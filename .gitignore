@@ -1,0 +1,16 @@
+# Credentials — keep local. The extension uses whatever Semrush session the
+# browser already has, so nothing in the code reads these.
+credentials.json
+login info.xls
+
+# Scraped input/output, specific to whoever is running it
+*.csv
+
+# Per-machine Claude Code overrides
+.claude/settings.local.json
+
+# OS / editor cruft
+Thumbs.db
+desktop.ini
+.DS_Store
+*.swp
