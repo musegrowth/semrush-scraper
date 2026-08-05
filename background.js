@@ -1728,6 +1728,9 @@ async function startNextKwOverview() {
     // ?db= and take whatever database the account defaults to".
     discover: options.topCountry,
     discovered: false,
+    // Set once this keyword's page has been loaded; later databases then reuse
+    // the tab instead of navigating again.
+    navigated: false,
     countryCount: options.countryCount,
     remainingDbs: [options.topCountry ? "" : specificDb],
     // Only set when a country was chosen but has no code to put in the URL.
@@ -1756,17 +1759,20 @@ async function startNextKwOverview() {
   await runNextKwOverviewPass();
 }
 
-// One pass = one database = one page load. Switching database through the URL
-// rather than the in-page dropdown is what makes this deterministic: the old
-// code clicked the dropdown from inside the content script, which had to guess
-// which of the header's identical-looking menus was the database one and could
-// not tell a failed switch from a successful one.
+// One pass = one database. The first pass loads the keyword's page; the rest
+// reuse it and change database through the in-page selector.
+//
+// They used to navigate to ?db=<code> each time, which bought nothing: the
+// Digitavision / 1clkaccess mirrors ignore that parameter, so the content
+// script had to drive the dropdown afterwards regardless — meaning every extra
+// database paid for a full page render and a second wait for the metrics
+// before the switch that actually did the work.
 async function runNextKwOverviewPass() {
   if (!isKwOverviewRunning || stopRequested) return;
 
   const pending = kwOverviewPending;
   if (!pending) {
-    setTimeout(() => startNextKwOverview(), 300);
+    setTimeout(() => startNextKwOverview(), 200);
     return;
   }
 
@@ -1777,10 +1783,20 @@ async function runNextKwOverviewPass() {
 
   const db = pending.remainingDbs.shift();
   pending.currentDb = db;
+
+  // The tab is already showing this keyword after the first pass.
+  const reuseTab = pending.navigated === true;
+  pending.navigated = true;
+  if (reuseTab) {
+    sendLog(
+      `[KWOverview] Switching "${pending.keyword}" to ${semrushDbName(db) || db} in place (no reload)`
+    );
+  }
+
   await triggerKwOverviewScrape(
     { keyword: pending.keyword, rowNumber: pending.rowNumber },
     0,
-    false,
+    reuseTab,
     db
   );
 }
@@ -1839,7 +1855,7 @@ function finishKwOverviewKeyword(forcedStatus = "") {
   sendLog(
     `[KWOverview] Finished "${keyword}" — ${countriesDone} database row(s), ${status}.`
   );
-  setTimeout(() => startNextKwOverview(), 300);
+  setTimeout(() => startNextKwOverview(), 150);
 }
 
 // `dbCode` is the database this pass should read: a ?db= code, "" for the
@@ -3278,7 +3294,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       }
 
       if (pending.remainingDbs.length > 0 && isKwOverviewRunning && !stopRequested) {
-        setTimeout(() => runNextKwOverviewPass(), 300);
+        setTimeout(() => runNextKwOverviewPass(), 150);
         return;
       }
 

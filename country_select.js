@@ -454,13 +454,25 @@
     return null;
   }
 
-  async function filterDropdown(text) {
+  // Poll for the filtered list instead of sleeping a flat 500ms for it: the
+  // list re-renders in well under that most of the time, and this runs on every
+  // database switch of every keyword.
+  async function filterDropdown(text, timeoutMs = 900) {
     const input = findDropdownSearchInput();
     if (!input) return false;
 
     input.focus();
     setNativeValue(input, text);
-    await sleep(500);
+
+    const target = String(text || "").toLowerCase();
+    const start = Date.now();
+    while (Date.now() - start < timeoutMs) {
+      await sleep(80);
+      const options = databaseMenuOptions(1);
+      if (options.length && options.length <= 12) {
+        if (options.some((o) => optionName(o).toLowerCase().startsWith(target))) break;
+      }
+    }
     return true;
   }
 
@@ -554,12 +566,14 @@
   async function waitForCountryApplied(target, waitForData) {
     // Let the reload start before the caller waits for fresh data, otherwise
     // the still-visible old numbers can be read as if they were the new ones.
-    await sleep(1000);
+    // Short, because the real guard is the header flipping to the new database
+    // below — this only has to outlast the click handler.
+    await sleep(400);
 
     const start = Date.now();
     while (Date.now() - start < 8000) {
       if (countryMatches(getCurrentCountryName(), target)) break;
-      await sleep(200);
+      await sleep(120);
     }
 
     if (typeof waitForData === "function") await waitForData();

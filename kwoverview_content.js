@@ -434,7 +434,7 @@
       // Enough countries for what was asked for, or the list has stopped
       // growing — either way there is nothing more to wait for.
       if (best.length >= wanted) return best;
-      if (stableSince && Date.now() - stableSince > 1500) return best;
+      if (stableSince && Date.now() - stableSince > 900) return best;
 
       // The card can legitimately be empty (keyword with no global data) —
       // once loading has finished, give it a short grace and accept that.
@@ -446,7 +446,7 @@
         return best;
       }
 
-      await sleep(400);
+      await sleep(250);
     }
     return best;
   }
@@ -737,8 +737,10 @@
         }
       }
 
-      // Each probe scans the DOM for caption nodes, so poll gently.
-      await sleep(400);
+      // Each probe scans the DOM for caption nodes, so poll gently — but not so
+      // gently that a page which is already rendered (the second and third
+      // database of a top-country keyword) waits half a second to notice.
+      await sleep(250);
     }
 
     console.log("[KWOverview] Timeout waiting for overview data");
@@ -751,7 +753,7 @@
   // has nothing to show for this keyword — common, and waiting out the timeout
   // for a block that will never arrive is pure dead time, so one block plus a
   // short grace is treated as done.
-  async function waitForKeywordIdeas(timeoutMs = 10000, partialGraceMs = 2000) {
+  async function waitForKeywordIdeas(timeoutMs = 7000, partialGraceMs = 1200) {
     const start = Date.now();
     let partialAt = 0;
 
@@ -767,7 +769,7 @@
         else if (Date.now() - partialAt > partialGraceMs) return true;
       }
 
-      await sleep(400);
+      await sleep(250);
     }
     return false;
   }
@@ -878,13 +880,13 @@
       const panel = findSerpPanel();
       if (panel && (panel.querySelector('a[href^="http"]') || isSerpPanelLoading(panel))) {
         scrollIntoViewSafely(panel);
-        await sleep(300);
+        await sleep(200);
         return panel;
       }
 
       if (scrollPageBy(step)) {
         atBottom = 0;
-        await sleep(350);
+        await sleep(220);
         continue;
       }
 
@@ -923,8 +925,15 @@
       // Re-resolved each round: the stub can be replaced by the real card once
       // the fetch lands, and the panel must stay in view for it to happen.
       const panel = findSerpPanel() || found;
-      scrollIntoViewSafely(panel);
-      await sleep(400);
+
+      // Only re-scroll when it has actually drifted off screen. Calling
+      // scrollIntoView every round forces a layout on a page this size, and it
+      // runs several times a second for every keyword.
+      const box = panel.getBoundingClientRect();
+      if (box.bottom < 0 || box.top > window.innerHeight) {
+        scrollIntoViewSafely(panel);
+      }
+      await sleep(200);
 
       if (isSerpPanelLoading(panel)) {
         idleSince = 0;
@@ -932,10 +941,15 @@
         const rows = scrapeSerpAnalysis();
         if (rows.length > 0) {
           // One more beat before trusting the count — rows can still be
-          // streaming into the table while the first ones are readable.
-          await sleep(600);
-          const again = scrapeSerpAnalysis();
-          serpRowsCache = again.length > rows.length ? again : rows;
+          // streaming into the table while the first ones are readable. A full
+          // table is already everything there is, so skip the recheck.
+          if (rows.length >= MAX_SERP_ROWS) {
+            serpRowsCache = rows;
+          } else {
+            await sleep(400);
+            const again = scrapeSerpAnalysis();
+            serpRowsCache = again.length > rows.length ? again : rows;
+          }
           console.log(
             `[KWOverview] SERP Analysis: captured ${serpRowsCache.length} row(s)`
           );
@@ -949,7 +963,7 @@
         }
       }
 
-      await sleep(300);
+      await sleep(200);
     }
 
     console.log("[KWOverview] Timeout waiting for SERP Analysis");
