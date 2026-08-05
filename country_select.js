@@ -362,27 +362,49 @@
     return "";
   }
 
-  // A country name, not a keyword. Sources in order of trust: the database
-  // control's own `value`, then ?db=, then the header text. Returning "Unknown"
-  // is deliberate — a wrong-but-plausible value would silently poison the
-  // export.
+  // The visible label on the database control, e.g. "🇩🇪 Germany".
+  function triggerLabel() {
+    const trigger = findTrigger();
+    if (!trigger) return "";
+    const textEl = trigger.querySelector('[data-ui-name="LinkTrigger.Text"]');
+    return normText(textEl) || normText(trigger);
+  }
+
+  // The database the page is VISIBLY on, read only from the DOM.
+  //
+  // Deliberately never consults ?db=. That parameter is what we ASKED for, not
+  // what we got: the Digitavision / 1clkaccess mirrors accept it and quietly
+  // keep serving the account's default database. Answering "did ?db= apply?" by
+  // reading ?db= back is circular — it always said yes, so the corrective
+  // dropdown switch never ran and every database in a top-country run was
+  // scraped from whichever one happened to load, under the wrong country name.
+  function uiDbCode() {
+    const fromValue = triggerDbCode();
+    if (fromValue) return fromValue;
+
+    const fromLabel = dbCodeFor(triggerLabel());
+    if (fromLabel) return fromLabel;
+
+    return dbCodeFor(readCountryFromCaption());
+  }
+
+  // A country name, not a keyword. Sources in order of trust: what the page
+  // shows, then — only if none of that is readable — what the URL asked for.
+  // Returning "Unknown" is deliberate: a wrong-but-plausible value would
+  // silently poison the export.
   function getCurrentCountryName() {
-    const fromTrigger = DB_CODE_TO_NAME[triggerDbCode()];
-    if (fromTrigger) return fromTrigger;
+    const fromUi = DB_CODE_TO_NAME[uiDbCode()];
+    if (fromUi) return fromUi;
+
+    const label = triggerLabel();
+    const resolved = resolveDbLabel(label);
+    if (resolved) return resolved;
 
     const fromUrl = DB_CODE_TO_NAME[urlDbCode()];
     if (fromUrl) return fromUrl;
 
-    const trigger = findTrigger();
-    if (trigger) {
-      const textEl = trigger.querySelector('[data-ui-name="LinkTrigger.Text"]');
-      const raw = normText(textEl) || normText(trigger);
-      const resolved = resolveDbLabel(raw);
-      if (resolved) return resolved;
-
-      const cleaned = cleanDbLabel(raw);
-      if (cleaned && cleaned.length <= 40) return cleaned;
-    }
+    const cleaned = cleanDbLabel(label);
+    if (cleaned && cleaned.length <= 40) return cleaned;
 
     const fromCaption = readCountryFromCaption();
     return resolveDbLabel(fromCaption) || fromCaption || "Unknown";
@@ -390,7 +412,7 @@
 
   // The selected database as a ?db= code, or "" when it cannot be determined.
   function getCurrentDbCode() {
-    return triggerDbCode() || urlDbCode() || dbCodeFor(getCurrentCountryName());
+    return uiDbCode() || urlDbCode() || dbCodeFor(getCurrentCountryName());
   }
 
   function setNativeValue(input, value) {
@@ -690,6 +712,7 @@
   window.KwsCountry = {
     getCurrentCountryName,
     getCurrentDbCode,
+    getUiDbCode: uiDbCode,
     dbCodeFor,
     DB_CODE_TO_NAME,
     openCountryDropdown,

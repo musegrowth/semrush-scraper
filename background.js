@@ -180,6 +180,120 @@ chrome.storage.local.get(
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+// ============================== CSV DOWNLOADS ==============================
+// A timestamp in the user's own timezone. toISOString() is UTC, so on a file
+// saved at 10:11 in Dhaka it wrote "04-11" — a time that matches no clock the
+// user has looked at. The "T" and the stray milliseconds go with it.
+function localStamp(date = new Date()) {
+  const p = (n) => String(n).padStart(2, "0");
+  return (
+    `${date.getFullYear()}-${p(date.getMonth() + 1)}-${p(date.getDate())} ` +
+    `${p(date.getHours())}-${p(date.getMinutes())}-${p(date.getSeconds())}`
+  );
+}
+
+// Windows refuses these as a whole path component, whatever the extension.
+const RESERVED_WIN_NAMES = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i;
+
+// Chrome does not tell you when it dislikes a filename — it quietly drops the
+// one you asked for and derives a name from the URL instead, which for a data:
+// URL is just "download.csv". So everything Chrome can object to is removed
+// here rather than left for it to find: the characters Windows reserves,
+// control codes, and the leading/trailing dots and spaces that make a path
+// component invalid.
+function cleanNameSegment(text) {
+  return String(text)
+      .replace(/[\\/:*?"<>|]/g, " ") // reserved on Windows
+      .replace(/[\u0000-\u001f\u007f]/g, "") // control characters
+      .replace(/\s+/g, " ")
+      .replace(/^[\s.]+|[\s.]+$/g, ""); // no leading or trailing dot/space
+}
+
+function safeDownloadName(name, fallback = "export") {
+  // Split the extension off first so the dot before it survives the trim.
+  const raw = String(name || "");
+  const dot = raw.lastIndexOf(".");
+  let base = cleanNameSegment(dot > 0 ? raw.slice(0, dot) : raw);
+  const ext = cleanNameSegment(dot > 0 ? raw.slice(dot + 1) : "csv").replace(
+    /[^a-z0-9]/gi,
+    ""
+  );
+
+  if (!base || RESERVED_WIN_NAMES.test(base)) base = fallback;
+  // A path component tops out at 255 characters; leave room for " (12).csv".
+  if (base.length > 180) base = base.slice(0, 180).trim();
+
+  return `${base}.${ext || "csv"}`;
+}
+
+// A folder path for chrome.downloads: every segment sanitised, the "/" kept.
+function safeDownloadPath(path) {
+  const parts = String(path || "").split("/").filter(Boolean);
+  const file = parts.pop() || "export.csv";
+  const dirs = parts
+    .map(cleanNameSegment)
+    .map((p) => (!p || RESERVED_WIN_NAMES.test(p) ? "folder" : p));
+  return [...dirs, safeDownloadName(file)].join("/");
+}
+
+// The name Chrome actually wrote. `DownloadItem.filename` is the full path and
+// is only final once the item leaves "in_progress", so it is polled briefly.
+async function resolveDownloadName(downloadId) {
+  if (!downloadId && downloadId !== 0) return "";
+  for (let attempt = 0; attempt < 12; attempt++) {
+    const [item] = await chrome.downloads.search({ id: downloadId }).catch(() => []);
+    if (item?.filename) return item.filename.split(/[\\/]/).pop();
+    if (item && item.state === "interrupted") return "";
+    await sleep(200);
+  }
+  return "";
+}
+
+// Every export goes through here, so a name Chrome rewrote is reported in the
+// log instead of being discovered later in the Downloads folder.
+//
+// MV3 service workers have no URL.createObjectURL, so the CSV travels as a
+// data: URL — that is also why the filename matters: without one Chrome falls
+// back to "download.csv".
+async function downloadCsv(csvContent, wantedName, label = "CSV") {
+  const url = "data:text/csv;charset=utf-8," + encodeURIComponent(csvContent);
+  const filename = safeDownloadPath(wantedName);
+
+  let downloadId;
+  try {
+    downloadId = await chrome.downloads.download({
+      url,
+      filename,
+      saveAs: false,
+      conflictAction: "uniquify",
+    });
+  } catch (e) {
+    // Chrome rejected the name outright. Retry with a plain ASCII version
+    // rather than losing the export.
+    const plain = safeDownloadName(
+      filename.split("/").pop().replace(/[^\w.\- ]/g, "").replace(/ +/g, "_")
+    );
+    sendLog(
+      `${label}: Chrome refused "${filename}" (${e?.message || e}) — retrying as "${plain}"`
+    );
+    downloadId = await chrome.downloads.download({
+      url,
+      filename: plain,
+      saveAs: false,
+      conflictAction: "uniquify",
+    });
+  }
+
+  const wanted = filename.split("/").pop();
+  const actual = await resolveDownloadName(downloadId);
+  if (actual && actual !== wanted) {
+    sendLog(`${label} saved as "${actual}" — Chrome renamed it from "${wanted}".`);
+  } else {
+    sendLog(`${label} saved as: ${actual || filename}`);
+  }
+  return actual || filename;
+}
+
 function extractSemrushDbFromUrl(maybeUrl) {
   if (!maybeUrl) return "";
   try {
@@ -1150,22 +1264,11 @@ async function exportKeywordGapCSV() {
       lines.push(safe.join(","));
     });
 
-    const csvContent = lines.join("\n");
-    const url = "data:text/csv;charset=utf-8," + encodeURIComponent(csvContent);
-    const timestamp = new Date()
-      .toISOString()
-      .replace(/[:.]/g, "-")
-      .slice(0, 19);
-    const filename = `keyword_gap_export_${timestamp}.csv`;
-
-    await chrome.downloads.download({
-      url,
-      filename,
-      saveAs: false,
-    });
-
-    sendLog(`Keyword Gap CSV exported: ${filename}`);
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    await downloadCsv(
+      lines.join("\n"),
+      `Keyword Gap data ${localStamp()}.csv`,
+      "Keyword Gap CSV"
+    );
   } catch (error) {
     sendLog(`Error exporting Keyword Gap CSV: ${error.message}`);
   }
@@ -1475,22 +1578,11 @@ async function exportKeywordMagicCSV() {
       lines.push(safe.join(","));
     });
 
-    const csvContent = lines.join("\n");
-    const url = "data:text/csv;charset=utf-8," + encodeURIComponent(csvContent);
-    const timestamp = new Date()
-      .toISOString()
-      .replace(/[:.]/g, "-")
-      .slice(0, 19);
-    const filename = `keyword_magic_export_${timestamp}.csv`;
-
-    await chrome.downloads.download({
-      url,
-      filename,
-      saveAs: false,
-    });
-
-    sendLog(`Keyword Magic CSV exported: ${filename}`);
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    await downloadCsv(
+      lines.join("\n"),
+      `Keyword Magic Tool data ${localStamp()}.csv`,
+      "Keyword Magic CSV"
+    );
   } catch (error) {
     sendLog(`Error exporting Keyword Magic CSV: ${error.message}`);
   }
@@ -2015,21 +2107,13 @@ async function exportKwOverviewCSV() {
       lines.push(safe.join(","));
     });
 
-    const csvContent = lines.join("\n");
-    const url = "data:text/csv;charset=utf-8," + encodeURIComponent(csvContent);
-    const timestamp = new Date()
-      .toISOString()
-      .replace(/[:.]/g, "-")
-      .slice(0, 19);
-    const filename = `kw_overview_export_${timestamp}.csv`;
-
-    await chrome.downloads.download({
-      url,
-      filename,
-      saveAs: false,
-    });
-
-    sendLog(`KW Overview CSV exported: ${filename}`);
+    // Named after the mode as the popup shows it, so the download itself says
+    // which tool produced it.
+    await downloadCsv(
+      lines.join("\n"),
+      `KW Overview data ${localStamp()}.csv`,
+      "KW Overview CSV"
+    );
   } catch (error) {
     sendLog(`Error exporting KW Overview CSV: ${error.message}`);
   }
@@ -2545,25 +2629,12 @@ async function exportCSV() {
       lines.push(safe.join(","));
     });
 
-    const csvContent = lines.join("\n");
-    const url = "data:text/csv;charset=utf-8," + encodeURIComponent(csvContent);
-    const timestamp = new Date()
-      .toISOString()
-      .replace(/[:.]/g, "-")
-      .slice(0, 19);
-    const filename = `semrush_export_${timestamp}.csv`;
-
-    await chrome.downloads.download({
-      url,
-      filename,
-      saveAs: false, // Auto-download, no dialog
-    });
-
-    sendLog(`CSV exported successfully: ${filename}`);
+    await downloadCsv(
+      lines.join("\n"),
+      `Organic Rankings data ${localStamp()}.csv`,
+      "Organic Rankings CSV"
+    );
     sendLog(`Total rows exported: ${results.length}`);
-
-    // Clean up the object URL
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
   } catch (error) {
     sendLog(`Error exporting CSV: ${error.message}`);
     console.error("CSV export error:", error);
@@ -2608,10 +2679,6 @@ async function exportSingleCSV(city, site, rows) {
       lines.push(safe.join(","));
     });
 
-    const csvContent = lines.join("\n");
-    const blob = new Blob([csvContent], { type: "text/csv;charset=utf-8;" });
-    const url = URL.createObjectURL(blob);
-
     // Sanitize city name for folder creation - remove special chars but keep spaces initially
     let safeCity = (cityFolder || "Unknown")
       .replace(/[^a-zA-Z0-9_\s-]/g, "_")
@@ -2627,31 +2694,13 @@ async function exportSingleCSV(city, site, rows) {
       .replace(/^_+|_+$/g, "");
     if (!safeSite) safeSite = "site";
 
-    // Log intended folder creation under Downloads/output
-    sendLog(`Creating folder: output/${safeCity}/`);
-    const timestamp = new Date()
-      .toISOString()
-      .replace(/[:.]/g, "-")
-      .slice(0, 19);
-    // Folder structure: output/CityName/sitename_timestamp.csv
-    const filename = `output/${safeCity}/${safeSite}_${timestamp}.csv`;
-
-    sendLog(`Saving to folder: ${safeCity}/`);
-    // Browser will create folder automatically in Downloads directory
-    // Path will be: Downloads/CityName/sitename_timestamp.csv
-
-    // Force auto-download without any user prompt
-    await chrome.downloads.download({
-      url,
-      filename,
-      saveAs: false,
-      conflictAction: "uniquify",
-    });
-
-    sendLog(`âœ“ Saved to: output/${safeCity}/${safeSite}_${timestamp}.csv`);
-
-    // Clean up the object URL
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    // Chrome creates the folders under Downloads/ on its own.
+    sendLog(`Saving to folder: output/${safeCity}/`);
+    await downloadCsv(
+      lines.join("\n"),
+      `output/${safeCity}/${safeSite}_${localStamp()}.csv`,
+      "Per-site CSV"
+    );
   } catch (error) {
     sendLog(`Error exporting per-site CSV: ${error.message}`);
     console.error("Per-site CSV export error:", error);
@@ -2728,17 +2777,12 @@ async function exportDomainOverviewCSV() {
       lines.push(domainOverviewRecordToWideRow(rec, maxKw).map(escapeCsvValue).join(","));
     });
 
-    const csvContent = lines.join("\n");
-    const url = "data:text/csv;charset=utf-8," + encodeURIComponent(csvContent);
-    const timestamp = new Date()
-      .toISOString()
-      .replace(/[:.]/g, "-")
-      .slice(0, 19);
-    const filename = `domain_overview_export_${timestamp}.csv`;
-
-    await chrome.downloads.download({ url, filename, saveAs: false });
-
-    sendLog(`Domain Overview CSV exported successfully: ${filename}`);
+    // This mode is labelled "URL Overview" in the popup's mode dropdown.
+    await downloadCsv(
+      lines.join("\n"),
+      `URL Overview data ${localStamp()}.csv`,
+      "URL Overview CSV"
+    );
     sendLog(`Total domains exported: ${domainOverviewResults.length}`);
   } catch (error) {
     sendLog(`Error exporting Domain Overview CSV: ${error.message}`);
@@ -2786,17 +2830,11 @@ async function exportDomainOverviewFullCSV() {
       lines.push(domainOverviewFullRecordToRow(rec).map(escapeCsvValue).join(","));
     });
 
-    const csvContent = lines.join("\n");
-    const url = "data:text/csv;charset=utf-8," + encodeURIComponent(csvContent);
-    const timestamp = new Date()
-      .toISOString()
-      .replace(/[:.]/g, "-")
-      .slice(0, 19);
-    const filename = `domain_overview_metrics_export_${timestamp}.csv`;
-
-    await chrome.downloads.download({ url, filename, saveAs: false });
-
-    sendLog(`Domain Overview CSV exported successfully: ${filename}`);
+    await downloadCsv(
+      lines.join("\n"),
+      `Domain Overview data ${localStamp()}.csv`,
+      "Domain Overview CSV"
+    );
     sendLog(`Total domains exported: ${domainOverviewFullResults.length}`);
   } catch (error) {
     sendLog(`Error exporting Domain Overview CSV: ${error.message}`);
@@ -2813,10 +2851,6 @@ async function exportDomainOverviewSingleCSV(city, site, rec) {
     const lines = [domainOverviewHeader(maxKw).map(escapeCsvValue).join(",")];
     lines.push(domainOverviewRecordToWideRow(rec, maxKw).map(escapeCsvValue).join(","));
 
-    const csvContent = lines.join("\n");
-    // MV3 service workers have no URL.createObjectURL/Blob URL support — use a data URL.
-    const url = "data:text/csv;charset=utf-8," + encodeURIComponent(csvContent);
-
     let safeCity = (city || "Unknown")
       .replace(/[^a-zA-Z0-9_\s-]/g, "_")
       .replace(/\s+/g, "_")
@@ -2831,20 +2865,11 @@ async function exportDomainOverviewSingleCSV(city, site, rec) {
       .replace(/^_+|_+$/g, "");
     if (!safeSite) safeSite = "site";
 
-    const timestamp = new Date()
-      .toISOString()
-      .replace(/[:.]/g, "-")
-      .slice(0, 19);
-    const filename = `domain_overview/${safeCity}/${safeSite}_${timestamp}.csv`;
-
-    await chrome.downloads.download({
-      url,
-      filename,
-      saveAs: false,
-      conflictAction: "uniquify",
-    });
-
-    sendLog(`✓ Saved to: ${filename}`);
+    await downloadCsv(
+      lines.join("\n"),
+      `domain_overview/${safeCity}/${safeSite}_${localStamp()}.csv`,
+      "Per-site Domain Overview CSV"
+    );
   } catch (error) {
     sendLog(`Error exporting per-site Domain Overview CSV: ${error.message}`);
     console.error("Per-site Domain Overview CSV export error:", error);
@@ -2880,24 +2905,12 @@ async function exportReport() {
       lines.push(safe.join(","));
     }
 
-    const csvContent = lines.join("\n");
-    const url = "data:text/csv;charset=utf-8," + encodeURIComponent(csvContent);
-    const timestamp = new Date()
-      .toISOString()
-      .replace(/[:.]/g, "-")
-      .slice(0, 19);
-    const filename = `semrush_report_${timestamp}.csv`;
-
-    await chrome.downloads.download({
-      url,
-      filename,
-      saveAs: false,
-    });
-
-    sendLog(`Report exported successfully: ${filename}`);
+    await downloadCsv(
+      lines.join("\n"),
+      `Semrush report ${localStamp()}.csv`,
+      "Report"
+    );
     sendLog(`Total sites in report: ${allSites.length}`);
-
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
   } catch (error) {
     sendLog(`Error exporting report: ${error.message}`);
     console.error("Report export error:", error);
@@ -3208,7 +3221,19 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         return;
       }
 
-      pending.rows.push(...resultRows);
+      // One row per database. A pass that could not reach the database it was
+      // sent for re-reads the one already captured, and exporting the same
+      // country three times reads as three countries' worth of data.
+      for (const resultRow of resultRows) {
+        const name = String(resultRow?.country || "").trim();
+        if (name && name !== "Unknown" && pending.rows.some((r) => r.country === name)) {
+          sendLog(
+            `[KWOverview] Dropping a duplicate ${name} row for "${keyword}" — that database switch did not take.`
+          );
+          continue;
+        }
+        pending.rows.push(resultRow);
+      }
 
       // First pass of a top-country run: the Global Volume list tells us which
       // databases to visit, and each is then loaded through its own ?db= URL.
