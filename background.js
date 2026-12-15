@@ -65,6 +65,51 @@ let kwOverviewNavRetried = {};
 // database has been visited, and only then land in kwOverviewResults.
 let kwOverviewPending = null;
 
+// Top Pages specific state
+let topPagesQueue = [];
+let topPagesResults = [];
+let topPagesActiveTabId = null;
+let topPagesTotalCount = 0;
+let topPagesCompletedCount = 0;
+let topPagesActiveTimeout = null;
+let isTopPagesRunning = false;
+// The domain in flight, kept so a content script that reloads mid-run (the
+// in-page search can navigate the tab) can be handed its job again.
+let topPagesCurrentItem = null;
+let topPagesResumes = 0;
+// True once RUN_TOP_PAGES has actually been handed to the page. A content
+// script announcing itself BEFORE this is just the normal page load the
+// background is already driving — only a hello AFTER it means the document was
+// replaced under a running scrape and the job needs handing over again.
+let topPagesDispatched = false;
+
+// Just Scrape state. Not a running flag of its own — Just Scrape borrows one of
+// the report machineries above and this only records WHICH one, so the popup's
+// Download button knows which bucket the run filled. "" while idle.
+let justScrapeKind = "";
+
+// Just Scrape on a page with no dedicated scraper (or one whose scraper could
+// not read it): generic_content.js reads the page's main table, whatever its
+// columns are. Each run is kept as one block { page, url, headers, rows }.
+let isGenericRunning = false;
+let genericActiveTabId = null;
+let genericActiveTimeout = null;
+let justScrapeGenericResults = [];
+// The Top Pages Just Scrape run in flight, so a failed read can fall back to
+// the generic reader on the same tab instead of ending empty.
+let justScrapeTopPagesFallback = null;
+// How many table pages a Just Scrape run walks: 0 = all of them. Read from the
+// popup's setting when the run starts.
+let justScrapePageLimit = 0;
+
+// Safety net for a Just Scrape run. Walking pages takes a few seconds each, so
+// the net grows with the pages asked for, and "all pages" gets a long one.
+function justScrapeTimeoutMs() {
+  return justScrapePageLimit > 0
+    ? (5 + justScrapePageLimit) * 60 * 1000
+    : 4 * 60 * 60 * 1000;
+}
+
 // Shared state
 let siteStatus = {};
 let siteResults = [];
@@ -112,6 +157,8 @@ chrome.storage.local.get(
     "keywordGapData",
     "keywordMagicData",
     "kwOverviewData",
+    "topPagesData",
+    "justScrapeData",
     "siteStatus",
     "uiState",
     "settings",
@@ -142,6 +189,13 @@ chrome.storage.local.get(
     if (Array.isArray(data.kwOverviewData)) {
       kwOverviewResults = data.kwOverviewData;
       console.log(`[Startup] Loaded ${kwOverviewResults.length} KW Overview results`);
+    }
+    if (Array.isArray(data.topPagesData)) {
+      topPagesResults = data.topPagesData;
+      console.log(`[Startup] Loaded ${topPagesResults.length} Top Pages results`);
+    }
+    if (Array.isArray(data.justScrapeData)) {
+      justScrapeGenericResults = data.justScrapeData;
     }
     if (data.siteStatus) {
       siteStatus = data.siteStatus;
@@ -1253,11 +1307,11 @@ async function exportKeywordGapCSV() {
 
     sendLog(`Exporting ${keywordGapResults.length} Keyword Gap rows to CSV...`);
 
-    const header = ["keyword", "volume", "our_url"];
+    const header = ["keyword", "volume", "kd", "our_url"];
     const lines = [header.join(",")];
 
     keywordGapResults.forEach((row) => {
-      const safe = [row.keyword, row.volume, row.ourUrl].map((v) => {
+      const safe = [row.keyword, row.volume, row.kd ?? "", row.ourUrl].map((v) => {
         const s = String(v ?? "").replace(/"/g, '""');
         return /[",\n]/.test(s) ? `"${s}"` : s;
       });
@@ -1562,7 +1616,7 @@ async function exportKeywordMagicCSV() {
 
     sendLog(`Exporting ${keywordMagicResults.length} Keyword Magic rows to CSV...`);
 
-    const header = ["search_keyword", "country", "keyword", "volume"];
+    const header = ["search_keyword", "country", "keyword", "volume", "kd"];
     const lines = [header.join(",")];
 
     keywordMagicResults.forEach((row) => {
@@ -1571,6 +1625,7 @@ async function exportKeywordMagicCSV() {
         row.country || "N/A",
         row.keyword,
         row.volume,
+        row.kd ?? "",
       ].map((v) => {
         const s = String(v ?? "").replace(/"/g, '""');
         return /[",\n]/.test(s) ? `"${s}"` : s;
@@ -2135,6 +2190,887 @@ async function exportKwOverviewCSV() {
   }
 }
 
+// ========== TOP PAGES SCRAPING FUNCTIONS ==========
+// Top Pages is a DOMAIN report: it lists the best-performing pages of one site,
+// so the queue is fed by the "Urls" column of the shared Input CSV (the same
+// list Organic Rankings uses), reduced to one host per row.
+
+// "https://www.eleken.co/blog/x" -> "eleken.co". Semrush's Root Domain search
+// wants the bare host; a path would make it analyse that single page instead.
+function toRootDomainInput(value) {
+  const raw = String(value || "").trim();
+  if (!raw) return "";
+  try {
+    const u = new URL(/^https?:\/\//i.test(raw) ? raw : `https://${raw}`);
+    return u.hostname.replace(/^www\./i, "");
+  } catch (e) {
+    return raw.replace(/^https?:\/\//i, "").replace(/^www\./i, "").split("/")[0];
+  }
+}
+
+function buildTopPagesUrl(originUrl, domain, dbCode) {
+  let origin;
+  try {
+    origin = new URL(originUrl).origin;
+  } catch (e) {
+    origin = "https://smrs.digitavision.com";
+  }
+  const u = new URL(`${origin}/analytics/toppages/`);
+  u.searchParams.set("q", domain);
+  u.searchParams.set("searchType", "domain");
+  u.searchParams.set("db", (dbCode || "us").toLowerCase());
+  return u.toString();
+}
+
+// Country + row limit for a Top Pages run. Shares the Keyword-tools country
+// picker (one database per run — there is no top-country loop here).
+async function getTopPagesOptions() {
+  const { settings } = await chrome.storage.local.get("settings");
+  const country = settings?.kwSpecificCountryEnabled
+    ? (settings?.kwSpecificCountryName || "").trim()
+    : "";
+  const rowLimit = Math.max(0, parseInt(settings?.topPagesRowLimit, 10) || 0);
+  // How many table pages to walk per domain. 0 keeps paginating until the
+  // report runs out; the content script still has its own hard ceiling.
+  const pageLimit = Math.max(0, parseInt(settings?.topPagesPageLimit, 10) || 0);
+  return {
+    dbCode: semrushDbCode(country) || "us",
+    countryName: semrushDbName(country) || "United States",
+    rowLimit,
+    pageLimit,
+  };
+}
+
+async function startTopPagesScraping() {
+  if (isTopPagesRunning) {
+    sendLog("Top Pages scraping is already running!");
+    return;
+  }
+
+  lastRunType = "toppages";
+  justScrapeTopPagesFallback = null;
+
+  const { semrushInputs, settings } = await chrome.storage.local.get([
+    "semrushInputs",
+    "settings",
+  ]);
+  const inputs =
+    (Array.isArray(semrushInputs) && semrushInputs.length ? semrushInputs : null) ||
+    (Array.isArray(settings?.urls) ? settings.urls : []);
+
+  // START / END from the popup, in CSV row numbers: row 1 is the header, so row
+  // 2 is the first data row and maps to array index 0.
+  let startRow = parseInt(settings?.startRow, 10) || 2;
+  let endRow = parseInt(settings?.endRow, 10) || 0;
+  if (startRow <= 1) startRow = 2;
+  if (endRow === 1) endRow = 2;
+
+  const ranged = inputs.slice(startRow - 2, endRow > 0 ? endRow - 1 : undefined);
+
+  // One run per site: the CSV often lists several pages of the same domain, and
+  // Top Pages would return an identical table for each of them. Deduped AFTER
+  // the range is applied, so START keeps pointing at the CSV row the user typed
+  // — and each domain carries the row it first appeared on.
+  const seen = new Set();
+  topPagesQueue = [];
+  ranged.forEach((item, index) => {
+    const domain = toRootDomainInput(item?.url || item?.keyword || item);
+    if (!domain || seen.has(domain)) return;
+    seen.add(domain);
+    topPagesQueue.push({ domain, rowNumber: startRow + index });
+  });
+
+  if (topPagesQueue.length === 0) {
+    sendLog(
+      inputs.length > 0
+        ? `Error: No URLs in rows ${startRow}-${endRow > 0 ? endRow : "end"} (the CSV has ${inputs.length} data rows).`
+        : 'Error: No URLs loaded. Upload an Input CSV with a "Urls" column.'
+    );
+    return;
+  }
+
+  sendLog(
+    `Found ${topPagesQueue.length} domains to process (rows ${startRow}-${endRow > 0 ? endRow : "end"} of ${inputs.length})`
+  );
+
+  topPagesTotalCount = topPagesQueue.length;
+  topPagesCompletedCount = 0;
+  isTopPagesRunning = true;
+  stopRequested = false;
+
+  setStatus("Running Top Pages");
+  sendTopPagesProgress();
+  chrome.runtime
+    .sendMessage({ type: "SEMRUSH_STATUS_UPDATE", status: "Top Pages Scraping..." })
+    .catch(() => { });
+
+  const options = await getTopPagesOptions();
+  const targetUrl = buildTopPagesUrl(
+    "https://smrs.digitavision.com",
+    topPagesQueue[0].domain,
+    options.dbCode
+  );
+
+  try {
+    topPagesActiveTabId = await openSemrushTabAndNavigate(
+      targetUrl,
+      "analytics/toppages"
+    );
+  } catch (e) {
+    sendLog(`Failed to prepare Top Pages tab: ${e?.message || String(e)}`);
+    isTopPagesRunning = false;
+    return;
+  }
+
+  startNextTopPages();
+}
+
+async function startNextTopPages() {
+  if (!isTopPagesRunning || stopRequested) {
+    if (stopRequested) sendLog("[startNextTopPages] Stop requested by user.");
+    return;
+  }
+
+  if (topPagesQueue.length === 0) {
+    setStatus("Top Pages Completed");
+    sendTopPagesProgress();
+
+    if (topPagesResults.length > 0) {
+      sendLog(`Top Pages scraping completed! Collected ${topPagesResults.length} rows.`);
+      await exportTopPagesCSV();
+    } else {
+      sendLog("No data was collected from Top Pages.");
+    }
+
+    isTopPagesRunning = false;
+    sendTopPagesProgress();
+
+    setTimeout(() => {
+      chrome.runtime
+        .sendMessage({ type: "SEMRUSH_STATUS_UPDATE", status: "Ready to start" })
+        .catch(() => { });
+    }, 1000);
+    return;
+  }
+
+  const nextItem = topPagesQueue.shift();
+  sendLog(`[startNextTopPages] Processing domain: ${nextItem.domain}`);
+  sendTopPagesProgress();
+
+  siteStatus[nextItem.domain] = {
+    status: "running",
+    countryCount: 0,
+    type: "TopPages",
+    rowNumber: nextItem.rowNumber,
+  };
+  chrome.storage.local.set({ siteStatus });
+  broadcastMessage({
+    type: "SITE_STATUS",
+    site: nextItem.domain,
+    status: "running",
+    countryCount: 0,
+    statusType: "TopPages",
+    rowNumber: nextItem.rowNumber,
+  });
+
+  await triggerTopPagesScrape(nextItem);
+}
+
+// The RUN_TOP_PAGES job for one domain. A Just Scrape run takes no row cap and
+// walks the number of pages the popup's Just Scrape "Pages" setting asks for.
+function topPagesPayloadFor(item, options) {
+  return {
+    type: "RUN_TOP_PAGES",
+    domain: item.domain,
+    rowNumber: item.rowNumber,
+    rowLimit: item.justScrape ? 0 : options.rowLimit,
+    pageLimit: item.justScrape ? justScrapePageLimit : options.pageLimit,
+    skipSearch: !!item.justScrape,
+  };
+}
+
+async function triggerTopPagesScrape(item, retryCount = 0) {
+  if (!isTopPagesRunning || stopRequested) return;
+
+  if (!topPagesActiveTabId) {
+    const [currentActive] = await chrome.tabs.query({
+      active: true,
+      currentWindow: true,
+    });
+    topPagesActiveTabId = currentActive?.id || null;
+  }
+
+  if (!topPagesActiveTabId) {
+    sendLog("No active tab for Top Pages scraping.");
+    return;
+  }
+
+  const maxRetries = 3;
+  const options = await getTopPagesOptions();
+  topPagesCurrentItem = item;
+  topPagesDispatched = false;
+  if (retryCount === 0) topPagesResumes = 0;
+  sendLog(
+    `Top Pages scrape for: ${item.domain} (${options.countryName}) (attempt ${retryCount + 1}/${maxRetries + 1})`
+  );
+
+  // A domain with many pages paginates for a while, so the safety net is longer
+  // than the keyword tools' five minutes. A retry re-enters here, so the
+  // previous attempt's timer is cleared first — two live timers would each
+  // close the domain and skip the next one.
+  if (topPagesActiveTimeout) clearTimeout(topPagesActiveTimeout);
+  const timeoutMs = item.justScrape ? justScrapeTimeoutMs() : 10 * 60 * 1000;
+  topPagesActiveTimeout = setTimeout(() => {
+    sendLog(
+      `[SAFETY_TIMEOUT] No response for Top Pages after ${Math.round(timeoutMs / 60000)} minutes. Moving to next.`
+    );
+    topPagesCompletedCount += 1;
+    sendTopPagesProgress();
+    siteStatus[item.domain] = {
+      status: "timeout",
+      countryCount: 0,
+      type: "TopPages",
+      rowNumber: item.rowNumber,
+    };
+    chrome.storage.local.set({ siteStatus });
+    topPagesActiveTimeout = null;
+    setTimeout(() => startNextTopPages(), 500);
+  }, timeoutMs);
+
+  const payload = topPagesPayloadFor(item, options);
+
+  try {
+    // Each domain is loaded straight from the URL — the report carries both the
+    // site and the database, so there is no in-page search box to drive.
+    // Just Scrape is the exception: the tab is already parked on the report the
+    // user wants, and navigating would replace it.
+    if (!item.justScrape) {
+      const tab = await chrome.tabs.get(topPagesActiveTabId).catch(() => null);
+      const url = buildTopPagesUrl(tab?.url, item.domain, options.dbCode);
+      await navigateAndWaitForLoad(topPagesActiveTabId, url, "analytics/toppages");
+    }
+
+    await chrome.tabs.sendMessage(topPagesActiveTabId, payload);
+    topPagesDispatched = true;
+  } catch (e) {
+    try {
+      await chrome.scripting.executeScript({
+        target: { tabId: topPagesActiveTabId },
+        files: ["toppages_content.js"],
+      });
+      await sleep(500);
+      await chrome.tabs.sendMessage(topPagesActiveTabId, payload);
+      topPagesDispatched = true;
+    } catch (err) {
+      if (retryCount < maxRetries) {
+        sendLog(`Retrying Top Pages scrape in 1 second...`);
+        await sleep(1000);
+        return triggerTopPagesScrape(item, retryCount + 1);
+      }
+
+      sendLog(`Failed to communicate with Top Pages tab after ${maxRetries + 1} attempts.`);
+      if (topPagesActiveTimeout) {
+        clearTimeout(topPagesActiveTimeout);
+        topPagesActiveTimeout = null;
+      }
+      topPagesCompletedCount += 1;
+      sendTopPagesProgress();
+      siteStatus[item.domain] = {
+        status: "error",
+        countryCount: 0,
+        type: "TopPages",
+        rowNumber: item.rowNumber,
+      };
+      chrome.storage.local.set({ siteStatus });
+      setTimeout(() => startNextTopPages(), 500);
+    }
+  }
+}
+
+function sendTopPagesProgress() {
+  const completed = topPagesCompletedCount;
+  const total = topPagesTotalCount;
+  const percentage = total > 0 ? Math.round((completed / total) * 100) : 0;
+
+  uiState.progress = { completed, total, percentage };
+  chrome.storage.local.set({ uiState });
+  chrome.runtime
+    .sendMessage({ type: "PROGRESS", completed, total, percentage })
+    .catch(() => { });
+
+  if (isTopPagesRunning) {
+    chrome.action.setBadgeText({ text: `${completed}/${total}` });
+    chrome.action.setBadgeBackgroundColor({ color: "#6366f1" });
+  } else {
+    chrome.action.setBadgeText({ text: "" });
+  }
+}
+
+async function exportTopPagesCSV() {
+  try {
+    if (topPagesResults.length === 0) {
+      sendLog("No Top Pages data to export.");
+      return;
+    }
+
+    sendLog(`Exporting ${topPagesResults.length} Top Pages rows to CSV...`);
+
+    const header = ["domain", "country", "url", "traffic", "ref_domains", "top_keyword"];
+    const lines = [header.join(",")];
+
+    topPagesResults.forEach((row) => {
+      const safe = [
+        row.domain,
+        row.country || "N/A",
+        row.url,
+        row.traffic,
+        row.refDomains,
+        row.topKeyword,
+      ].map((v) => {
+        const s = String(v ?? "").replace(/"/g, '""');
+        return /[",\n]/.test(s) ? `"${s}"` : s;
+      });
+      lines.push(safe.join(","));
+    });
+
+    await downloadCsv(
+      lines.join("\n"),
+      `Top Pages data ${localStamp()}.csv`,
+      "Top Pages CSV"
+    );
+  } catch (error) {
+    sendLog(`Error exporting Top Pages CSV: ${error.message}`);
+  }
+}
+
+// ========================= JUST SCRAPE =========================
+//
+// Every other mode DRIVES Semrush: navigate to a report, type into the search
+// box, switch database, then read. Just Scrape does none of that. The user has
+// already set up the view they want — the domain, the country, the filters, the
+// sort — and each of those steps would throw it away. So it works out which
+// report the active tab is on from its URL, hands the job to that report's
+// content script with the search step disabled, and lets the ordinary result
+// handlers store the rows and write the CSV.
+//
+// Top Pages is the one report that still moves: its table paginates, so a run
+// there walks every page of the report on screen (no row or page cap).
+
+// Longest path first: "/analytics/keywordoverview" is tested before the shorter
+// site-report paths so it cannot be claimed by one of them.
+const JUST_SCRAPE_ROUTES = [
+  { kind: "toppages", path: "/analytics/toppages", mode: "toppages" },
+  { kind: "keywordoverview", path: "/analytics/keywordoverview", mode: "kwoverview" },
+  { kind: "keywordmagic", path: "/analytics/keywordmagic", mode: "keywordmagic" },
+  { kind: "keywordgap", path: "/analytics/keywordgap", mode: "keywordgap" },
+  // Only the Positions tab. The other Organic Research tabs (Overview, Pages,
+  // Competitors, Changes ...) have different tables, and the positions scraper
+  // would click back to Positions — replacing the view the user opened.
+  { kind: "organic", path: "/analytics/organic/positions", mode: "organic" },
+  { kind: "overview", path: "/analytics/overview", mode: "domainoverview" },
+];
+
+// Any other page: read its main table generically.
+const JUST_SCRAPE_GENERIC_ROUTE = { kind: "generic", path: "", mode: "generic" };
+
+function detectJustScrapeRoute(tabUrl) {
+  let path = "";
+  try {
+    const u = new URL(tabUrl);
+    if (!/^https?:$/.test(u.protocol)) return null;
+    path = u.pathname;
+  } catch (e) {
+    return null;
+  }
+  return JUST_SCRAPE_ROUTES.find((r) => path.includes(r.path)) || JUST_SCRAPE_GENERIC_ROUTE;
+}
+
+// What the open report is ABOUT: the ?q= it was loaded with — a domain or URL
+// for the site reports, a keyword for the keyword tools.
+function justScrapeSubject(tabUrl, fallback) {
+  try {
+    const q = new URL(tabUrl).searchParams.get("q") || "";
+    const decoded = decodeURIComponent(q).trim();
+    if (decoded) return decoded;
+  } catch (e) {
+    /* fall through to the fallback */
+  }
+  return fallback;
+}
+
+// Deliver a job to the open report, injecting its content script first if the
+// manifest never covered this page (a mirror host outside the matches list, or
+// a tab that was loaded before the extension was).
+async function sendToReportTab(tabId, files, message) {
+  // The pager helper must exist even when the report script is already live
+  // (a tab opened before the extension was updated has the script but not the
+  // helper). It guards itself, so loading it twice is harmless.
+  if (files.includes("pager.js")) {
+    await chrome.scripting
+      .executeScript({ target: { tabId }, files: ["pager.js"] })
+      .catch(() => { });
+  }
+  try {
+    await chrome.tabs.sendMessage(tabId, message);
+    return true;
+  } catch (e) {
+    try {
+      await chrome.scripting.executeScript({ target: { tabId }, files });
+      await sleep(600);
+      await chrome.tabs.sendMessage(tabId, message);
+      return true;
+    } catch (err) {
+      sendLog(
+        `[Just Scrape] Could not reach the page: ${err?.message || String(err)}`
+      );
+      return false;
+    }
+  }
+}
+
+// The single row this run is about. Left alongside any earlier rows, the same
+// way every other mode adds to the status table.
+function markJustScrapeRunning(site, type) {
+  siteStatus[site] = {
+    status: "running",
+    countryCount: 0,
+    totalCountries: 1,
+    type,
+    rowNumber: 0,
+  };
+  chrome.storage.local.set({ siteStatus });
+  broadcastMessage({
+    type: "SITE_STATUS",
+    site,
+    status: "running",
+    countryCount: 0,
+    totalCountries: 1,
+    statusType: type,
+    rowNumber: 0,
+  });
+}
+
+async function startJustScrape() {
+  if (
+    isSemrushRunning ||
+    isTopPagesRunning ||
+    isKeywordMagicRunning ||
+    isKwOverviewRunning ||
+    isKeywordGapRunning ||
+    isGenericRunning
+  ) {
+    sendLog("A scrape is already running!");
+    return;
+  }
+
+  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+  if (!tab?.id || !tab.url) {
+    sendLog("Just Scrape: there is no active tab to read.");
+    return;
+  }
+
+  const route = detectJustScrapeRoute(tab.url);
+  if (!route) {
+    sendLog(
+      "Just Scrape: the active tab is not a web page. Open the SEMrush page " +
+      "you want to scrape, then press Start."
+    );
+    setStatus("Idle");
+    chrome.runtime
+      .sendMessage({ type: "SEMRUSH_STATUS_UPDATE", status: "Ready to start" })
+      .catch(() => { });
+    return;
+  }
+
+  stopRequested = false;
+
+  // Just Scrape owns no CSV of its own, so it records which report bucket this
+  // run fills — that is what the popup's Download button follows afterwards.
+  justScrapeKind = route.mode;
+  const { settings } = await chrome.storage.local.get("settings");
+  justScrapePageLimit = settings?.justScrapeAllPages === false
+    ? Math.max(1, parseInt(settings?.justScrapePageLimit, 10) || 1)
+    : 0;
+  sendLog(
+    `[Just Scrape] Pages: ${justScrapePageLimit > 0 ? `first ${justScrapePageLimit}` : "all"}`
+  );
+  await chrome.storage.local.set({
+    settings: { ...(settings || {}), justScrapeLastKind: route.mode },
+  });
+
+  const subject = justScrapeSubject(tab.url, tab.title || "Current page");
+  sendLog(
+    `[Just Scrape] ${route.kind} report detected — reading "${subject}" from the open tab.`
+  );
+  chrome.runtime
+    .sendMessage({ type: "SEMRUSH_STATUS_UPDATE", status: "Just Scraping..." })
+    .catch(() => { });
+
+  if (route.kind === "toppages") return justScrapeTopPages(tab.id, subject);
+  if (route.kind === "keywordoverview") return justScrapeKwOverview(tab.id, subject);
+  if (route.kind === "keywordmagic") return justScrapeKeywordMagic(tab.id, subject);
+  if (route.kind === "keywordgap") return justScrapeKeywordGap(tab.id, subject);
+  if (route.kind === "generic") return justScrapeGeneric(tab.id, subject);
+  return justScrapeSemrush(tab.id, subject, route.kind);
+}
+
+// ---- Generic page reader (any page without a dedicated scraper) ----
+
+function finishGenericRun(statusText) {
+  if (genericActiveTimeout) {
+    clearTimeout(genericActiveTimeout);
+    genericActiveTimeout = null;
+  }
+  isGenericRunning = false;
+  genericActiveTabId = null;
+  setStatus(statusText);
+  chrome.action.setBadgeText({ text: "" });
+  uiState.progress = { completed: 1, total: 1, percentage: 100 };
+  chrome.storage.local.set({ uiState });
+  chrome.runtime
+    .sendMessage({ type: "PROGRESS", completed: 1, total: 1, percentage: 100 })
+    .catch(() => { });
+  setTimeout(() => {
+    chrome.runtime
+      .sendMessage({ type: "SEMRUSH_STATUS_UPDATE", status: "Ready to start" })
+      .catch(() => { });
+  }, 1000);
+}
+
+function setGenericSiteStatus(subject, status, rowCount, errorReason = "") {
+  const payload = {
+    status,
+    countryCount: status === "complete" ? 1 : 0,
+    totalCountries: 1,
+    keywordCount: rowCount,
+    type: "JustScrape",
+    rowNumber: 0,
+    errorReason,
+  };
+  siteStatus[subject] = payload;
+  chrome.storage.local.set({ siteStatus });
+  broadcastMessage({ type: "SITE_STATUS", site: subject, ...payload, statusType: "JustScrape" });
+}
+
+async function justScrapeGeneric(tabId, subject) {
+  lastRunType = "justscrape";
+  isGenericRunning = true;
+  genericActiveTabId = tabId;
+  justScrapeKind = "generic";
+  const { settings } = await chrome.storage.local.get("settings");
+  await chrome.storage.local.set({
+    settings: { ...(settings || {}), justScrapeLastKind: "generic" },
+  });
+
+  setStatus("Just Scraping page");
+  uiState.progress = { completed: 0, total: 1, percentage: 0 };
+  chrome.storage.local.set({ uiState });
+  chrome.runtime
+    .sendMessage({ type: "PROGRESS", completed: 0, total: 1, percentage: 0 })
+    .catch(() => { });
+  setGenericSiteStatus(subject, "running", 0);
+  sendLog("[Just Scrape] Reading the main table on this page (all columns).");
+
+  genericActiveTimeout = setTimeout(() => {
+    genericActiveTimeout = null;
+    sendLog("[Just Scrape] No response from the page in time.");
+    setGenericSiteStatus(subject, "timeout", 0, "No response from the page");
+    finishGenericRun("Just Scrape timed out");
+  }, justScrapeTimeoutMs());
+
+  const delivered = await sendToReportTab(tabId, ["pager.js", "generic_content.js"], {
+    type: "RUN_JUST_SCRAPE_GENERIC",
+    subject,
+    walkPages: true,
+    pageLimit: justScrapePageLimit,
+  });
+  if (!delivered) {
+    setGenericSiteStatus(subject, "error", 0, "Could not reach the page");
+    finishGenericRun("Just Scrape failed");
+  }
+}
+
+// One CSV for every generic block stored. Blocks from different pages have
+// different columns, so the header is the union of all of them in the order
+// they were first seen; a column a block lacks is left empty.
+async function exportJustScrapeCSV(blocks = justScrapeGenericResults, label = "") {
+  if (!Array.isArray(blocks) || blocks.length === 0) {
+    sendLog("No Just Scrape data to export.");
+    return;
+  }
+
+  const columns = [];
+  blocks.forEach((b) =>
+    (b.headers || []).forEach((h) => {
+      if (!columns.includes(h)) columns.push(h);
+    })
+  );
+
+  const esc = (v) => {
+    const s = String(v ?? "").replace(/"/g, '""');
+    return /[",\n\r]/.test(s) ? `"${s}"` : s;
+  };
+
+  const lines = [["page", "subject", ...columns].map(esc).join(",")];
+  let rowCount = 0;
+  blocks.forEach((b) => {
+    const index = columns.map((c) => (b.headers || []).indexOf(c));
+    (b.rows || []).forEach((row) => {
+      const values = index.map((i) => (i >= 0 ? row[i] : ""));
+      lines.push([b.pageTitle, b.subject, ...values].map(esc).join(","));
+      rowCount++;
+    });
+  });
+
+  const safeLabel = String(label || "").replace(/[\\/:*?"<>|]+/g, " ").trim().slice(0, 60);
+  sendLog(`Exporting ${rowCount} Just Scrape rows to CSV...`);
+  await downloadCsv(
+    lines.join("\n"),
+    `Just Scrape${safeLabel ? ` - ${safeLabel}` : ""} ${localStamp()}.csv`,
+    "Just Scrape CSV"
+  );
+}
+
+// The dedicated Top Pages reader failed or read nothing during a Just Scrape:
+// end that run quietly and hand the same tab to the generic reader. Returns
+// false (and changes nothing) when this is not such a run.
+async function fallBackToGeneric(domain, reason) {
+  const fb = justScrapeTopPagesFallback;
+  if (!fb || fb.domain !== domain || stopRequested) return false;
+  justScrapeTopPagesFallback = null;
+
+  isTopPagesRunning = false;
+  topPagesCurrentItem = null;
+  sendLog(
+    `[Just Scrape] Top Pages reader could not read this page (${reason || "unknown"}) — trying the generic table reader.`
+  );
+  await justScrapeGeneric(fb.tabId, domain);
+  return true;
+}
+
+// Top Pages: one domain, every pagination page of it.
+async function justScrapeTopPages(tabId, domain) {
+  // If the dedicated reader cannot make sense of the page, the generic one
+  // gets a go on the same tab before the run is called empty.
+  justScrapeTopPagesFallback = { tabId, domain };
+  lastRunType = "toppages";
+  isTopPagesRunning = true;
+  topPagesQueue = [];
+  topPagesTotalCount = 1;
+  topPagesCompletedCount = 0;
+  topPagesActiveTabId = tabId;
+  topPagesResumes = 0;
+
+  setStatus("Running Top Pages");
+  sendTopPagesProgress();
+  markJustScrapeRunning(domain, "TopPages");
+  sendLog("[Just Scrape] Walking every pagination page of this Top Pages report.");
+
+  await triggerTopPagesScrape({ domain, rowNumber: 0, justScrape: true });
+}
+
+// analytics/overview and analytics/organic/* both run on content.js and report
+// through the Semrush result handlers, so the empty queue afterwards writes the
+// CSV and ends the run.
+async function justScrapeSemrush(tabId, site, kind) {
+  const isOverview = kind === "overview";
+
+  lastRunType = "semrush";
+  currentScrapeMode = isOverview ? "domainoverview" : "organic";
+  isSemrushRunning = true;
+  isRunning = true;
+  semrushQueue = [];
+  queue = [];
+  semrushTotalCount = 1;
+  totalCount = 1;
+  semrushCompletedCount = 0;
+  completedCount = 0;
+  semrushCountriesPerSite = 1;
+  semrushActiveTabId = tabId;
+  activeTabId = tabId;
+  // Nothing follows this run, so there is no next input to rotate the tab for.
+  semrushTabRotationDue = false;
+  rowNumberMap[site] = 0;
+
+  setStatus(isOverview ? "Running URL Overview" : "Running Semrush");
+  sendProgress();
+  markJustScrapeRunning(site, "Semrush");
+
+  // Without a reply the run would sit "running" forever, so close it out here.
+  semrushActiveTimeout = setTimeout(() => {
+    semrushActiveTimeout = null;
+    activeTimeout = null;
+    sendLog("[Just Scrape] No response from the page after 5 minutes.");
+    siteStatus[site] = {
+      status: "timeout",
+      countryCount: 0,
+      totalCountries: 1,
+      type: "Semrush",
+      rowNumber: 0,
+      errorReason: "No response from the page",
+    };
+    chrome.storage.local.set({ siteStatus });
+    semrushCompletedCount += 1;
+    completedCount = semrushCompletedCount;
+    sendProgress();
+    startNextSemrush();
+  }, isOverview ? 5 * 60 * 1000 : justScrapeTimeoutMs());
+  activeTimeout = semrushActiveTimeout;
+
+  const delivered = await sendToReportTab(tabId, ["pager.js", "content.js"], {
+    type: isOverview ? "RUN_JUST_SCRAPE_OVERVIEW" : "RUN_JUST_SCRAPE_POSITIONS",
+    site,
+    pageLimit: justScrapePageLimit,
+  });
+
+  if (!delivered) {
+    clearTimeout(semrushActiveTimeout);
+    semrushActiveTimeout = null;
+    activeTimeout = null;
+    semrushCompletedCount += 1;
+    completedCount = semrushCompletedCount;
+    sendProgress();
+    await startNextSemrush();
+  }
+}
+
+// KW Overview: one keyword, one database — the one already loaded. The pending
+// record starts with no databases left to visit, so the result closes the
+// keyword out at once instead of looking for more.
+async function justScrapeKwOverview(tabId, keyword) {
+  lastRunType = "kwoverview";
+  isKwOverviewRunning = true;
+  kwOverviewQueue = [];
+  kwOverviewTotalCount = 1;
+  kwOverviewCompletedCount = 0;
+  kwOverviewActiveTabId = tabId;
+  kwOverviewNavRetried = {};
+  kwOverviewPending = {
+    keyword,
+    rowNumber: 0,
+    rows: [],
+    discover: false,
+    discovered: true,
+    navigated: true,
+    countryCount: 1,
+    remainingDbs: [],
+    fallbackCountry: "",
+    totalCountries: 1,
+  };
+
+  setStatus("Running KW Overview");
+  sendKwOverviewProgress();
+  markJustScrapeRunning(keyword, "KWOverview");
+
+  // skipSearch keeps the tab where it is; an empty database keeps the content
+  // script off the country dropdown.
+  await triggerKwOverviewScrape({ keyword, rowNumber: 0 }, 0, true, "");
+}
+
+// Keyword Magic: the table as filtered and sorted on screen, no row cap.
+async function justScrapeKeywordMagic(tabId, keyword) {
+  lastRunType = "keywordmagic";
+  isKeywordMagicRunning = true;
+  keywordMagicQueue = [];
+  keywordMagicTotalCount = 1;
+  keywordMagicCompletedCount = 0;
+  keywordMagicActiveTabId = tabId;
+
+  setStatus("Running Keyword Magic Tool");
+  sendKeywordMagicProgress();
+  markJustScrapeRunning(keyword, "KeywordMagic");
+
+  keywordMagicActiveTimeout = setTimeout(() => {
+    keywordMagicActiveTimeout = null;
+    sendLog("[Just Scrape] No response from the Keyword Magic page in time.");
+    keywordMagicCompletedCount += 1;
+    sendKeywordMagicProgress();
+    siteStatus[keyword] = {
+      status: "timeout",
+      countryCount: 0,
+      type: "KeywordMagic",
+      rowNumber: 0,
+    };
+    chrome.storage.local.set({ siteStatus });
+    startNextKeywordMagic();
+  }, justScrapeTimeoutMs());
+
+  const delivered = await sendToReportTab(
+    tabId,
+    ["pager.js", "country_select.js", "keywordmagic_content.js"],
+    {
+      // Walk the table's pages (pageLimit 0 = all of them).
+      walkPages: true,
+      pageLimit: justScrapePageLimit,
+      type: "RUN_KEYWORD_MAGIC",
+      keyword,
+      rowNumber: 0,
+      // No country and no top-country walk: read the database on screen.
+      country: "",
+      topCountry: false,
+      countryCount: 1,
+      // 0 means "no limit" to the content script.
+      kwPerCountry: 0,
+      skipSearch: true,
+    }
+  );
+
+  if (!delivered) {
+    clearTimeout(keywordMagicActiveTimeout);
+    keywordMagicActiveTimeout = null;
+    keywordMagicCompletedCount += 1;
+    sendKeywordMagicProgress();
+    await startNextKeywordMagic();
+  }
+}
+
+// Keyword Gap: the comparison the user already ran, on whichever result tab
+// (Missing / Weak / Strong ...) is open.
+async function justScrapeKeywordGap(tabId, subject) {
+  lastRunType = "keywordgap";
+  isKeywordGapRunning = true;
+  keywordGapQueue = [];
+  keywordGapTotalCount = 1;
+  keywordGapCompletedCount = 0;
+  keywordGapActiveTabId = tabId;
+
+  setStatus("Running Keyword Gap");
+  sendKeywordGapProgress();
+  markJustScrapeRunning(subject, "KeywordGap");
+
+  keywordGapActiveTimeout = setTimeout(() => {
+    keywordGapActiveTimeout = null;
+    sendLog("[Just Scrape] No response from the Keyword Gap page in time.");
+    keywordGapCompletedCount += 1;
+    sendKeywordGapProgress();
+    siteStatus[subject] = {
+      status: "timeout",
+      countryCount: 0,
+      type: "KeywordGap",
+      rowNumber: 0,
+    };
+    chrome.storage.local.set({ siteStatus });
+    startNextKeywordGap();
+  }, justScrapeTimeoutMs());
+
+  const delivered = await sendToReportTab(tabId, ["pager.js", "keywordgap_content.js"], {
+    type: "RUN_KEYWORD_GAP",
+    ourUrl: subject,
+    competitors: [],
+    rowNumber: 0,
+    justScrape: true,
+    pageLimit: justScrapePageLimit,
+  });
+
+  if (!delivered) {
+    clearTimeout(keywordGapActiveTimeout);
+    keywordGapActiveTimeout = null;
+    keywordGapCompletedCount += 1;
+    sendKeywordGapProgress();
+    await startNextKeywordGap();
+  }
+}
+
 // ========== STOP FUNCTION ==========
 function stopAllProcesses() {
   sendLog("[STOP] Stop button clicked - stopping all processes immediately");
@@ -2217,6 +3153,42 @@ function stopAllProcesses() {
     }
   }
 
+  // Stop Top Pages
+  if (isTopPagesRunning) {
+    isTopPagesRunning = false;
+    topPagesCurrentItem = null;
+    sendLog("[STOP] Top Pages scraping stopped.");
+
+    if (topPagesActiveTabId) {
+      chrome.tabs
+        .sendMessage(topPagesActiveTabId, { type: "STOP_SCRAPING" })
+        .catch(() => { });
+    }
+
+    if (topPagesActiveTimeout) {
+      clearTimeout(topPagesActiveTimeout);
+      topPagesActiveTimeout = null;
+    }
+  }
+
+  // Stop Just Scrape (generic page reader)
+  justScrapeTopPagesFallback = null;
+  if (isGenericRunning) {
+    isGenericRunning = false;
+    sendLog("[STOP] Just Scrape stopped.");
+    if (genericActiveTabId) {
+      chrome.tabs
+        .sendMessage(genericActiveTabId, { type: "STOP_SCRAPING" })
+        .catch(() => { });
+    }
+    genericActiveTabId = null;
+    if (genericActiveTimeout) {
+      clearTimeout(genericActiveTimeout);
+      genericActiveTimeout = null;
+    }
+    chrome.action.setBadgeText({ text: "" });
+  }
+
   setStatus("Stopped");
   if (lastRunType === "keywordgap") {
     sendKeywordGapProgress();
@@ -2224,6 +3196,8 @@ function stopAllProcesses() {
     sendKeywordMagicProgress();
   } else if (lastRunType === "kwoverview") {
     sendKwOverviewProgress();
+  } else if (lastRunType === "toppages") {
+    sendTopPagesProgress();
   } else {
     sendProgress();
   }
@@ -2963,6 +3937,15 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     return true;
   }
 
+  // ========== START JUST SCRAPE ==========
+  if (msg.type === "START_JUST_SCRAPE") {
+    (async () => {
+      await startJustScrape();
+    })();
+    sendResponse({ started: true });
+    return true;
+  }
+
   // ========== START KEYWORD GAP ==========
   if (msg.type === "START_KEYWORD_GAP") {
     (async () => {
@@ -2981,6 +3964,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           keywordGapResults.push({
             keyword: r.keyword,
             volume: r.volume,
+            kd: r.kd || "",
             ourUrl: ourUrl,
           });
         });
@@ -3077,6 +4061,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           country: r.country || country || "Unknown",
           keyword: r.keyword,
           volume: r.volume,
+          kd: r.kd || "",
         });
       });
     }
@@ -3200,6 +4185,190 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     setTimeout(() => startNextKeywordMagic(), 500); // Reduced from 2000ms
   }
 
+
+  // ========== START TOP PAGES ==========
+  if (msg.type === "START_TOP_PAGES") {
+    (async () => {
+      await startTopPagesScraping();
+    })();
+    return true;
+  }
+
+  // ========== TOP PAGES PAGE RESULT (rows streamed while paginating) ==========
+  if (msg.type === "TOP_PAGES_PAGE_RESULT") {
+    const { domain, rows, rowNumber, db } = msg;
+    const country = semrushDbName(db) || db || "Unknown";
+
+    sendLog(`[TopPages] ${domain} - ${country}: +${rows ? rows.length : 0} pages`);
+
+    if (Array.isArray(rows)) {
+      rows.forEach((r) => {
+        topPagesResults.push({
+          domain,
+          country,
+          url: r.url,
+          traffic: r.traffic,
+          refDomains: r.refDomains,
+          topKeyword: r.topKeyword,
+        });
+      });
+    }
+
+    chrome.storage.local.set({ topPagesData: topPagesResults });
+    broadcastMessage({
+      type: "DATA_UPDATE",
+      count: topPagesResults.length,
+      sample: topPagesResults.slice(-5),
+    });
+
+    const pageCount = topPagesResults.filter((r) => r.domain === domain).length;
+    siteStatus[domain] = {
+      status: "running",
+      countryCount: 1,
+      totalCountries: 1,
+      currentCountry: country,
+      keywordCount: pageCount,
+      type: "TopPages",
+      rowNumber,
+    };
+    chrome.storage.local.set({ siteStatus });
+    broadcastMessage({
+      type: "SITE_STATUS",
+      site: domain,
+      status: "running",
+      countryCount: 1,
+      totalCountries: 1,
+      currentCountry: country,
+      keywordCount: pageCount,
+      statusType: "TopPages",
+      rowNumber,
+    });
+
+    return true;
+  }
+
+  // ========== TOP PAGES RESULT (Final) ==========
+  if (msg.type === "TOP_PAGES_RESULT") {
+    (async () => {
+      const { domain, rows, rowNumber, db } = msg;
+      const country = semrushDbName(db) || db || "Unknown";
+
+      if (topPagesActiveTimeout) {
+        clearTimeout(topPagesActiveTimeout);
+        topPagesActiveTimeout = null;
+      }
+
+      // Just Scrape that came back empty: let the generic reader try the page.
+      if (!(rows && rows.length) && (await fallBackToGeneric(domain, "no rows read"))) return;
+      justScrapeTopPagesFallback = null;
+
+      // Rows already landed via TOP_PAGES_PAGE_RESULT — this is the completion
+      // signal for the domain.
+      chrome.storage.local.set({ topPagesData: topPagesResults });
+      broadcastMessage({
+        type: "DATA_UPDATE",
+        count: topPagesResults.length,
+        sample: topPagesResults.slice(-5),
+      });
+
+      const status = rows && rows.length > 0 ? "complete" : "error";
+      const statusPayload = {
+        status,
+        countryCount: 1,
+        totalCountries: 1,
+        currentCountry: country,
+        keywordCount: rows ? rows.length : 0,
+        type: "TopPages",
+        rowNumber,
+        errorReason: status === "error" ? "No pages found in the Top Pages table" : "",
+      };
+      siteStatus[domain] = statusPayload;
+      chrome.storage.local.set({ siteStatus });
+      broadcastMessage({
+        type: "SITE_STATUS",
+        site: domain,
+        ...statusPayload,
+        statusType: "TopPages",
+      });
+
+      topPagesCurrentItem = null;
+      topPagesCompletedCount += 1;
+      sendTopPagesProgress();
+      sendLog(
+        `[TOP_PAGES_RESULT] Completed for ${domain}. Found ${rows ? rows.length : 0} pages (${country}).`
+      );
+      setTimeout(() => startNextTopPages(), 300);
+    })();
+    return true;
+  }
+
+  // ========== TOP PAGES ERROR ==========
+  if (msg.type === "TOP_PAGES_ERROR") {
+    const { domain, error, rowNumber } = msg;
+
+    if (topPagesActiveTimeout) {
+      clearTimeout(topPagesActiveTimeout);
+      topPagesActiveTimeout = null;
+    }
+
+    if (justScrapeTopPagesFallback && justScrapeTopPagesFallback.domain === domain) {
+      fallBackToGeneric(domain, error);
+      return true;
+    }
+
+    sendLog(`Top Pages ERROR for ${domain}: ${error}`);
+
+    topPagesCurrentItem = null;
+    topPagesCompletedCount += 1;
+    sendTopPagesProgress();
+
+    siteStatus[domain] = {
+      status: "error",
+      countryCount: 0,
+      type: "TopPages",
+      rowNumber,
+      errorReason: error || "",
+    };
+    chrome.storage.local.set({ siteStatus });
+    broadcastMessage({
+      type: "SITE_STATUS",
+      site: domain,
+      status: "error",
+      countryCount: 0,
+      statusType: "TopPages",
+      rowNumber,
+      errorReason: error || "",
+    });
+
+    setTimeout(() => startNextTopPages(), 500);
+  }
+
+  // ========== TOP PAGES CONTENT SCRIPT (RE)LOADED ==========
+  // Typing into the page's search box can navigate the tab, which kills the
+  // scrape that was running in the old document. The fresh content script says
+  // hello here, and the domain in flight is handed to it again — this time the
+  // page is already on the right report, so it goes straight to reading rows.
+  if (msg.type === "TOP_PAGES_READY") {
+    if (isTopPagesRunning && !stopRequested && topPagesCurrentItem && topPagesDispatched) {
+      if (topPagesResumes >= 2) {
+        sendLog(`[TopPages] Not resuming ${topPagesCurrentItem.domain} again (resume limit reached).`);
+        return true;
+      }
+      topPagesResumes += 1;
+      const item = topPagesCurrentItem;
+      const tabId = sender?.tab?.id;
+      sendLog(`[TopPages] Page reloaded mid-run — resuming ${item.domain}.`);
+      (async () => {
+        if (tabId) topPagesActiveTabId = tabId;
+        const options = await getTopPagesOptions();
+        await sleep(800);
+        chrome.tabs
+          .sendMessage(topPagesActiveTabId, topPagesPayloadFor(item, options))
+          .catch(() => { });
+      })();
+    }
+    return true;
+  }
 
   // ========== START KW OVERVIEW ==========
   if (msg.type === "START_KW_OVERVIEW") {
@@ -3791,6 +4960,74 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       }
     })();
   }
+  if (msg.type === "DOWNLOAD_JUST_SCRAPE_CSV") {
+    (async () => {
+      if (justScrapeGenericResults.length > 0) {
+        await exportJustScrapeCSV(justScrapeGenericResults, "all pages");
+      } else {
+        sendLog("No Just Scrape data available to download. Please run scraping first.");
+      }
+    })();
+  }
+
+  // ========== JUST SCRAPE (generic page reader) RESULT ==========
+  if (msg.type === "JUST_SCRAPE_GENERIC_RESULT") {
+    (async () => {
+      if (!isGenericRunning) return; // stopped meanwhile
+      const subject = msg.subject || "Current page";
+      const block = {
+        subject,
+        pageTitle: msg.pageTitle || "",
+        pageUrl: msg.pageUrl || "",
+        headers: Array.isArray(msg.headers) ? msg.headers : [],
+        rows: Array.isArray(msg.rows) ? msg.rows : [],
+        scrapedAt: new Date().toISOString(),
+      };
+
+      if (block.rows.length === 0) {
+        sendLog(`[Just Scrape] The table on this page had no rows.`);
+        setGenericSiteStatus(subject, "error", 0, "No rows in the page's table");
+        finishGenericRun("Just Scrape found no data");
+        return;
+      }
+
+      justScrapeGenericResults.push(block);
+      await chrome.storage.local.set({ justScrapeData: justScrapeGenericResults });
+      const total = justScrapeGenericResults.reduce((n, b) => n + b.rows.length, 0);
+      broadcastMessage({ type: "DATA_UPDATE", count: total, sample: [] });
+
+      sendLog(
+        `[Just Scrape] Read ${block.rows.length} rows (${block.headers.length} columns, ${msg.pages || 1} page(s)) from "${block.pageTitle || subject}".`
+      );
+      setGenericSiteStatus(subject, "complete", block.rows.length);
+
+      // This run's file holds this page only; Download gives every page kept.
+      await exportJustScrapeCSV([block], block.pageTitle || subject);
+      finishGenericRun("Just Scrape Completed");
+    })();
+    return true;
+  }
+
+  if (msg.type === "JUST_SCRAPE_GENERIC_ERROR") {
+    if (isGenericRunning) {
+      const subject = msg.subject || "Current page";
+      sendLog(`[Just Scrape] ERROR: ${msg.error || "unknown"}`);
+      setGenericSiteStatus(subject, "error", 0, String(msg.error || "").slice(0, 50));
+      finishGenericRun("Just Scrape failed");
+    }
+    return true;
+  }
+
+  if (msg.type === "DOWNLOAD_TOP_PAGES_CSV") {
+    (async () => {
+      if (topPagesResults.length > 0) {
+        await exportTopPagesCSV();
+        sendLog(`Downloaded Top Pages data: ${topPagesResults.length} entries`);
+      } else {
+        sendLog("No Top Pages data available to download. Please run scraping first.");
+      }
+    })();
+  }
   if (msg.type === "DOWNLOAD_REPORT") {
     exportReport();
   }
@@ -3850,6 +5087,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       keywordGapResults = [];
       keywordMagicResults = [];
       kwOverviewResults = [];
+      topPagesResults = [];
+      justScrapeGenericResults = [];
       siteStatus = {};
       rowNumberMap = {};
 
@@ -3868,6 +5107,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         "keywordGapData",
         "keywordMagicData",
         "kwOverviewData",
+        "topPagesData",
+        "justScrapeData",
         "siteStatus",
         "rowNumberMap",
         "semrushInputs",
@@ -3967,11 +5208,24 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         isSemrushRunning ||
         isKeywordGapRunning ||
         isKeywordMagicRunning ||
-        isKwOverviewRunning,
+        isKwOverviewRunning ||
+        isTopPagesRunning ||
+        isGenericRunning,
       isSemrushRunning,
       isKeywordGapRunning,
       isKeywordMagicRunning,
       isKwOverviewRunning,
+      isTopPagesRunning,
+      // Just Scrape borrows one of the machineries above (or runs the generic
+      // reader), so it is "running" exactly while that one is.
+      isJustScrapeRunning:
+        isGenericRunning ||
+        (!!justScrapeKind &&
+          (isSemrushRunning ||
+            isKeywordGapRunning ||
+            isKeywordMagicRunning ||
+            isKwOverviewRunning ||
+            isTopPagesRunning)),
     });
     return true;
   }
@@ -4099,6 +5353,13 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         count = Array.isArray(keywordMagicKeywords) ? keywordMagicKeywords.length : 0;
       } else if (mode === "kwoverview") {
         count = Array.isArray(kwOverviewKeywords) ? kwOverviewKeywords.length : 0;
+      } else if (mode === "toppages") {
+        // One run per site, so repeated pages of the same domain count once.
+        count = new Set(
+          (Array.isArray(semrushInputs) ? semrushInputs : [])
+            .map((i) => toRootDomainInput(i?.url || i?.keyword))
+            .filter(Boolean)
+        ).size;
       } else {
         count = Array.isArray(semrushInputs) ? semrushInputs.length : 0;
       }
@@ -4124,5 +5385,13 @@ chrome.tabs.onRemoved.addListener((tabId) => {
   }
   if (tabId === kwOverviewActiveTabId) {
     kwOverviewActiveTabId = null;
+  }
+  if (tabId === topPagesActiveTabId) {
+    topPagesActiveTabId = null;
+  }
+  // The page being read is gone, so the generic run can never report back.
+  if (tabId === genericActiveTabId && isGenericRunning) {
+    sendLog("[Just Scrape] The tab was closed mid-run.");
+    finishGenericRun("Just Scrape stopped (tab closed)");
   }
 });

@@ -46,6 +46,10 @@
       } else if (runningStatus?.isKeywordMagicRunning) {
         console.log("[Content] Redirecting to Keyword Magic Tool page (run in progress)...");
         window.location.href = `${mirrorOrigin}/analytics/keywordmagic/start`;
+      } else if (runningStatus?.isTopPagesRunning) {
+        console.log("[Content] Redirecting to Top Pages (run in progress)...");
+        window.location.href =
+          `${mirrorOrigin}/analytics/toppages/`;
       } else if (runningStatus?.isSemrushRunning) {
         console.log("[Content] Redirecting to organic positions (run in progress)...");
         window.location.href =
@@ -2450,6 +2454,214 @@
   }
 
   // Listen for controlled runs from background. Also auto-run once on page load.
+  // ============================== JUST SCRAPE ==============================
+  // "Just Scrape" reads the report the tab is ALREADY on. No search box, no
+  // country switch, no navigation — every one of those would replace the very
+  // view the user asked to capture. The background decides which report this is
+  // from the tab URL and sends the matching message.
+
+  // Database shown in the URL, used as the country label when the on-page
+  // selector cannot be read.
+  function dbCodeFromUrl() {
+    try {
+      return (new URL(location.href).searchParams.get("db") || "").toUpperCase();
+    } catch (e) {
+      return "";
+    }
+  }
+
+  // analytics/overview — the metrics cards plus the Top Organic Keywords table.
+  async function runJustScrapeOverview(site) {
+    // The widgets lazy-render (Top Organic Keywords only builds its rows once
+    // scrolled into view), so keep the fullest snapshot seen rather than the
+    // first one that comes back.
+    let snapshot = null;
+    const waitStart = Date.now();
+
+    while (Date.now() - waitStart < 20000) {
+      if (shouldStop) break;
+      if (isNothingFoundOnOverview()) break;
+
+      const snap = scrapeDomainOverview();
+      const got = snap.topKeywords.length;
+      const expected = snap.topKeywordsExpectedRows;
+      const elapsed = Date.now() - waitStart;
+
+      if (got === 0) scrollTopOrganicKeywordsIntoView();
+      if (!snapshot || got > snapshot.topKeywords.length) snapshot = snap;
+
+      if (got > 0 && expected && got >= expected) break;
+      if (got > 0 && !expected && elapsed > 1500) break;
+      // Genuinely keyword-less page: accept only after the table has had time
+      // to say so through both its counters.
+      if (
+        elapsed > 4000 &&
+        got === 0 &&
+        !snap.topKeywordsCount &&
+        !expected
+      ) {
+        break;
+      }
+
+      await sleep(300);
+    }
+
+    if (!shouldStop) {
+      const finalSnap = scrapeDomainOverview();
+      if (!snapshot || finalSnap.topKeywords.length > snapshot.topKeywords.length) {
+        snapshot = finalSnap;
+      }
+    }
+
+    if (!snapshot || isNothingFoundOnOverview()) {
+      chrome.runtime.sendMessage({
+        type: "SCRAPE_ERROR",
+        site,
+        city: "Just Scrape",
+        error: "No Domain Overview data on this page",
+      });
+      return;
+    }
+
+    chrome.runtime.sendMessage({
+      type: "LOG",
+      message: `[Just Scrape] Overview ${site}: traffic=${snapshot.organicTraffic || "N/A"}, kws=${snapshot.organicKeywords || "N/A"}, top=${snapshot.topKeywords.length}`,
+    });
+
+    chrome.runtime.sendMessage({
+      type: "DOMAIN_OVERVIEW_RESULT",
+      site,
+      city: "Just Scrape",
+      data: snapshot,
+    });
+  }
+
+  // analytics/organic/positions — the keyword table as currently filtered and
+  // sorted. The sort order is left alone on purpose: it is part of what the
+  // user is looking at.
+  async function runJustScrapePositions(site, pageLimit = 0) {
+    try {
+      await ensurePositionsTabSelected(8000);
+    } catch (e) {
+      /* best-effort */
+    }
+    if (shouldStop) return;
+
+    const table = await waitForTable(25000);
+    if (shouldStop) return;
+
+    const country = getSelectedCountryLabel() || dbCodeFromUrl() || "Unknown";
+
+    if (!table) {
+      chrome.runtime.sendMessage({
+        type: "SCRAPE_ERROR",
+        site,
+        city: "Just Scrape",
+        error: checkForErrors() || "Positions table did not load",
+      });
+      return;
+    }
+
+    // Rows are virtualised — they only exist while on screen — so each page has
+    // to be scrolled through to be read. No target, so it runs until scrolling
+    // stops producing new rows; then the pager moves on, up to `pageLimit`
+    // pages (0 = all of them).
+    const pager = window.SemrushPager;
+    const cap = pager ? pager.pageCap(pageLimit) : 1;
+    const byKey = new Map();
+    const firstKey = () => {
+      const r = scrapeRows(country, site)[0];
+      return r ? `${r.keyword}|${r.url || ""}` : "";
+    };
+
+    for (let page = 1; page <= cap; page++) {
+      if (shouldStop) break;
+      const before = byKey.size;
+      for (const r of await scrapeTopKeywordsWithScroll(country, site, Infinity)) {
+        const key = `${r.keyword}|${r.url || ""}`;
+        if (!byKey.has(key)) byKey.set(key, r);
+      }
+      if (page > 1 && byKey.size === before) break;
+
+      chrome.runtime.sendMessage({
+        type: "LOG",
+        message: `[Just Scrape] Positions page ${page}: ${byKey.size} keywords so far`,
+      });
+
+      if (page >= cap || !pager) break;
+      window.scrollTo(0, 0);
+      if (!(await pager.goNext(firstKey, { shouldStop: () => shouldStop }))) break;
+    }
+    const rows = Array.from(byKey.values());
+
+    chrome.runtime.sendMessage({
+      type: "LOG",
+      message: `[Just Scrape] Positions ${site} (${country}): ${rows.length} keywords`,
+    });
+
+    chrome.runtime.sendMessage({
+      type: "COUNTRY_PROGRESS",
+      site,
+      countryCount: 1,
+    });
+
+    if (rows.length > 0) {
+      chrome.runtime.sendMessage({
+        type: "SCRAPE_RESULT",
+        site,
+        city: "Just Scrape",
+        rows,
+        isPartial: true,
+        countryName: country,
+      });
+    }
+
+    chrome.runtime.sendMessage({
+      type: "SCRAPE_COMPLETE",
+      site,
+      city: "Just Scrape",
+    });
+  }
+
+  chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+    if (msg.type !== "RUN_JUST_SCRAPE_OVERVIEW" && msg.type !== "RUN_JUST_SCRAPE_POSITIONS") {
+      return;
+    }
+
+    // Acknowledge synchronously. The background awaits this send and treats a
+    // rejection as "the script isn't here", re-injecting and re-sending — which
+    // against a live listener would run the scrape twice.
+    sendResponse({ started: true });
+
+    (async () => {
+      const runningStatus = await chrome.runtime
+        .sendMessage({ type: "CHECK_RUNNING_STATUS" })
+        .catch(() => null);
+      if (!runningStatus?.isSemrushRunning) {
+        console.log("[Just Scrape] Ignoring (no run is active).");
+        return;
+      }
+
+      shouldStop = false;
+      const site = msg.site || getSiteFromUrl() || location.href;
+
+      try {
+        if (msg.type === "RUN_JUST_SCRAPE_OVERVIEW") {
+          await runJustScrapeOverview(site);
+        } else {
+          await runJustScrapePositions(site, parseInt(msg.pageLimit, 10) || 0);
+        }
+      } catch (e) {
+        chrome.runtime.sendMessage({
+          type: "SCRAPE_ERROR",
+          site,
+          city: "Just Scrape",
+          error: e?.message || String(e),
+        });
+      }
+    })();
+  });
+
   chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     if (msg.type === "RUN_TOP_PAGE_OVERVIEW" && msg.site) {
       (async () => {

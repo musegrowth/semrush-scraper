@@ -96,10 +96,40 @@
             <option value="organic">Organic Rankings</option>
             <option value="domainoverview">URL Overview</option>
             <option value="domainoverviewfull">Domain Overview</option>
+            <option value="toppages">Top Pages</option>
             <option value="keywordgap">Keyword Gap</option>
             <option value="keywordmagic">Keyword Magic Tool</option>
             <option value="kwoverview">KW Overview</option>
+            <option value="justscrape">Just Scrape</option>
           </select>
+        </div>
+
+        <!-- Just Scrape: no inputs at all. Whatever SEMrush report the active tab
+             is already showing is what gets scraped. -->
+        <div class="control-row" id="justScrapeInfoRow" style="display: none">
+          <span class="csv-count-label" id="justScrapeInfo"
+            >Scrapes whichever SEMrush page is open in the current tab, as you
+            set it up (domain, country, filters). Any page with a data table
+            works; tables with pages are read page by page.</span
+          >
+        </div>
+
+        <!-- Just Scrape: how many table pages to walk (Prev / Next / Page n of N). -->
+        <div class="control-row" id="justScrapePagesRow" style="display: none">
+          <label class="mode-label" for="justScrapePagesMode">Pages:</label>
+          <select id="justScrapePagesMode" class="mode-select">
+            <option value="all">All pages</option>
+            <option value="custom">First N pages</option>
+          </select>
+          <input
+            type="number"
+            id="justScrapePageLimitInput"
+            min="1"
+            value="1"
+            class="compact-input"
+            style="display: none; width: 70px"
+            title="Scrape page 1 up to this page number, then stop."
+          />
         </div>
 
         <!-- Shared Input CSV (columns: kws + Urls) — feeds whichever mode is selected -->
@@ -155,6 +185,33 @@
               min="1"
               value="20"
               class="compact-input"
+            />
+          </div>
+        </div>
+
+        <!-- Top Pages: how much of the report to take per domain. The run for a
+             domain ends at whichever of the two limits is reached first. -->
+        <div class="control-row" id="topPagesLimitsRow" style="display: none">
+          <div class="row-input-group">
+            <label for="topPagesRowLimitInput">Pages / Domain</label>
+            <input
+              type="number"
+              id="topPagesRowLimitInput"
+              min="0"
+              value="0"
+              class="compact-input"
+              title="How many page rows to collect per domain. 0 (the default) collects every row."
+            />
+          </div>
+          <div class="row-input-group">
+            <label for="topPagesPageLimitInput">Pagination Pages</label>
+            <input
+              type="number"
+              id="topPagesPageLimitInput"
+              min="0"
+              value="0"
+              class="compact-input"
+              title="How many table pages to walk through per domain (each Next click is one page). 0 (the default) keeps paginating until the report runs out."
             />
           </div>
         </div>
@@ -237,7 +294,7 @@
         </div>
 
         <!-- Row Range Inputs -->
-        <div class="control-row">
+        <div class="control-row" id="rowRangeRow">
           <div class="row-input-group">
             <label>Start</label>
             <input

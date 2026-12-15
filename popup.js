@@ -60,6 +60,46 @@ const kwCountryCountInput = document.getElementById("kwCountryCountInput");
 const kwPerCountryGroup = document.getElementById("kwPerCountryGroup");
 const kwPerCountryInput = document.getElementById("kwPerCountryInput");
 
+// Just Scrape: reads whatever report the current tab is on, so it has no inputs
+const justScrapeInfoRow = document.getElementById("justScrapeInfoRow");
+const rowRangeRow = document.getElementById("rowRangeRow");
+const justScrapePagesRow = document.getElementById("justScrapePagesRow");
+const justScrapePagesMode = document.getElementById("justScrapePagesMode");
+const justScrapePageLimitInput = document.getElementById("justScrapePageLimitInput");
+
+// Just Scrape "Pages": All, or page 1 up to N. Stored as
+// settings.justScrapeAllPages + settings.justScrapePageLimit.
+function syncJustScrapePagesInput() {
+  const custom = justScrapePagesMode?.value === "custom";
+  if (justScrapePageLimitInput) {
+    justScrapePageLimitInput.style.display = custom ? "inline-block" : "none";
+  }
+}
+
+async function saveJustScrapePages() {
+  let limit = parseInt(justScrapePageLimitInput?.value, 10);
+  if (!Number.isFinite(limit) || limit < 1) limit = 1;
+  if (justScrapePageLimitInput) justScrapePageLimitInput.value = String(limit);
+  syncJustScrapePagesInput();
+
+  const { settings } = await chrome.storage.local.get("settings");
+  await chrome.storage.local.set({
+    settings: {
+      ...(settings || {}),
+      justScrapeAllPages: justScrapePagesMode?.value !== "custom",
+      justScrapePageLimit: limit,
+    },
+  });
+}
+
+justScrapePagesMode?.addEventListener("change", saveJustScrapePages);
+justScrapePageLimitInput?.addEventListener("change", saveJustScrapePages);
+
+// Top Pages: rows collected per domain
+const topPagesLimitsRow = document.getElementById("topPagesLimitsRow");
+const topPagesRowLimitInput = document.getElementById("topPagesRowLimitInput");
+const topPagesPageLimitInput = document.getElementById("topPagesPageLimitInput");
+
 // Organic Research: Exact Country Elements
 const organicExactCountryRow = document.getElementById("organicExactCountryRow");
 const organicExactCountryToggle = document.getElementById(
@@ -116,8 +156,9 @@ const STATUS_ICONS = {
 // Per-mode default for the "x/y" progress cell in the status tables.
 // KW Overview scrapes a single page per keyword, so its denominator is 1.
 function defaultTotalCountries(type) {
-  // Keyword Magic and KW Overview both scrape a single page per keyword.
-  if (type === "KeywordMagic" || type === "KWOverview") return 1;
+  // Keyword Magic and KW Overview both scrape a single page per keyword, and
+  // Top Pages reads a single database per domain.
+  if (type === "KeywordMagic" || type === "KWOverview" || type === "TopPages") return 1;
   return 20;
 }
 
@@ -240,9 +281,22 @@ function renderSiteStatusList() {
           ? "#22d3ee"
           : "#94a3b8";
       const typeColor =
-        type === "KeywordMagic" ? "#10b981" : type === "KWOverview" ? "#f59e0b" : "#3b82f6";
+        type === "KeywordMagic"
+          ? "#10b981"
+          : type === "KWOverview"
+          ? "#f59e0b"
+          : type === "TopPages"
+          ? "#6366f1"
+          : type === "JustScrape"
+          ? "#ec4899"
+          : "#3b82f6";
 
-      const displayText = rowNumber > 0 ? `Row ${rowNumber}` : site;
+      // Just Scrape rows are named after the page (its ?q= or tab title), which
+      // is page-controlled text — escape it before it goes into innerHTML.
+      const displayText = (rowNumber > 0 ? `Row ${rowNumber}` : String(site))
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;");
 
       // Get status icon
       const icon = STATUS_ICONS[status] || STATUS_ICONS.pending;
@@ -250,7 +304,17 @@ function renderSiteStatusList() {
 
       // For KeywordMagic show country progress + keyword count if complete
       let statusText;
-      if (type === "KeywordMagic") {
+      if (type === "JustScrape") {
+        statusText =
+          status === "running" ? "reading" : `${keywordCount || 0} rows`;
+      } else if (type === "TopPages") {
+        // The useful number here is how many page rows came back, not a
+        // country counter — Top Pages only ever visits one database.
+        statusText =
+          status === "running" && keywordCount === 0
+            ? currentCountry || "loading"
+            : `${keywordCount} pages`;
+      } else if (type === "KeywordMagic") {
         if (status === "complete") {
           statusText = `${countryCount}/${totalCountries} (${keywordCount} kw)`;
         } else if (status === "running" && currentCountry) {
@@ -281,16 +345,29 @@ function updateDataPreview(count, sample) {
 }
 
 function updateStorageCount() {
-  chrome.storage.local.get(["scrapedData", "domainOverviewData", "domainOverviewFullData", "keywordGapData", "keywordMagicData", "kwOverviewData", "settings"], (data) => {
-    const currentMode = data.settings?.scrapeMode || "organic";
+  chrome.storage.local.get(["scrapedData", "domainOverviewData", "domainOverviewFullData", "keywordGapData", "keywordMagicData", "kwOverviewData", "topPagesData", "justScrapeData", "settings"], (data) => {
+    // Just Scrape stores into whichever report's bucket it last filled, so the
+    // counter follows that instead of the mode name.
+    const selectedMode = data.settings?.scrapeMode || "organic";
+    const currentMode =
+      selectedMode === "justscrape"
+        ? data.settings?.justScrapeLastKind || "organic"
+        : selectedMode;
     let storedCount = 0;
 
-    if (currentMode === "keywordgap") {
+    if (currentMode === "generic") {
+      // One block per page read; count the rows inside them.
+      storedCount = Array.isArray(data.justScrapeData)
+        ? data.justScrapeData.reduce((n, b) => n + (b?.rows?.length || 0), 0)
+        : 0;
+    } else if (currentMode === "keywordgap") {
       storedCount = Array.isArray(data.keywordGapData) ? data.keywordGapData.length : 0;
     } else if (currentMode === "keywordmagic") {
       storedCount = Array.isArray(data.keywordMagicData) ? data.keywordMagicData.length : 0;
     } else if (currentMode === "kwoverview") {
       storedCount = Array.isArray(data.kwOverviewData) ? data.kwOverviewData.length : 0;
+    } else if (currentMode === "toppages") {
+      storedCount = Array.isArray(data.topPagesData) ? data.topPagesData.length : 0;
     } else if (currentMode === "domainoverviewfull") {
       storedCount = Array.isArray(data.domainOverviewFullData) ? data.domainOverviewFullData.length : 0;
     } else if (currentMode === "domainoverview") {
@@ -303,17 +380,43 @@ function updateStorageCount() {
   });
 }
 
+// Top Pages analyses a SITE, so an input list of many pages from one domain is
+// a single run. Mirrors toRootDomainInput() in background.js.
+function countDistinctDomains(inputs) {
+  if (!Array.isArray(inputs)) return 0;
+  const domains = new Set();
+  inputs.forEach((item) => {
+    const raw = String(item?.url || item?.keyword || item || "").trim();
+    if (!raw) return;
+    let host = "";
+    try {
+      host = new URL(/^https?:\/\//i.test(raw) ? raw : `https://${raw}`).hostname;
+    } catch (e) {
+      host = raw.replace(/^https?:\/\//i, "").split("/")[0];
+    }
+    host = host.replace(/^www\./i, "");
+    if (host) domains.add(host);
+  });
+  return domains.size;
+}
+
 function updateInputCounts() {
   chrome.storage.local.get(["semrushInputs", "ourWebsiteUrls", "keywordMagicKeywords", "kwOverviewKeywords", "settings"], (data) => {
     const currentMode = data.settings?.scrapeMode || "organic";
     let inputCount = 0;
 
-    if (currentMode === "keywordgap") {
+    if (currentMode === "justscrape") {
+      // One report — the one already open in the tab.
+      inputCount = 1;
+    } else if (currentMode === "keywordgap") {
       inputCount = Array.isArray(data.ourWebsiteUrls) ? data.ourWebsiteUrls.length : 0;
     } else if (currentMode === "keywordmagic") {
       inputCount = Array.isArray(data.keywordMagicKeywords) ? data.keywordMagicKeywords.length : 0;
     } else if (currentMode === "kwoverview") {
       inputCount = Array.isArray(data.kwOverviewKeywords) ? data.kwOverviewKeywords.length : 0;
+    } else if (currentMode === "toppages") {
+      // Top Pages runs once per site, so repeated pages of one domain count once.
+      inputCount = countDistinctDomains(data.semrushInputs);
     } else {
       inputCount = Array.isArray(data.semrushInputs) ? data.semrushInputs.length : 0;
     }
@@ -907,16 +1010,25 @@ const COMMON_SEMRUSH_DATABASES = [
   "Venezuela", "Vietnam", "Zambia", "Zimbabwe",
 ];
 
+// Modes driven by the shared Semrush database picker. Top Pages joins them for
+// the country choice only — it reads one database per run, so it has no
+// top-country loop and no per-country keyword count.
 function isKwCountryMode(mode) {
-  return mode === "keywordmagic" || mode === "kwoverview";
+  return mode === "keywordmagic" || mode === "kwoverview" || mode === "toppages";
 }
 
 function setKwCountryControlsVisibility(mode) {
   const applies = isKwCountryMode(mode);
-  const topEnabled = applies && !!kwTopCountryToggle?.checked;
+  const supportsTopCountry = applies && mode !== "toppages";
+  const topEnabled = supportsTopCountry && !!kwTopCountryToggle?.checked;
 
   if (kwCountryRow) kwCountryRow.style.display = applies ? "flex" : "none";
-  if (kwTopCountryRow) kwTopCountryRow.style.display = applies ? "flex" : "none";
+  if (kwTopCountryRow) {
+    kwTopCountryRow.style.display = supportsTopCountry ? "flex" : "none";
+  }
+  if (topPagesLimitsRow) {
+    topPagesLimitsRow.style.display = mode === "toppages" ? "flex" : "none";
+  }
 
   // Top country picks the database itself, so the manual selector stands down —
   // same precedence Organic uses between "Top page" and "Exact Country".
@@ -960,6 +1072,30 @@ async function saveKwLimits() {
     },
   });
 }
+
+// Persist the two Top Pages limits. Either can be 0 for "no limit", and a
+// domain stops at whichever one it reaches first.
+async function saveTopPagesLimits() {
+  let rowLimit = parseInt(topPagesRowLimitInput?.value, 10);
+  if (!Number.isFinite(rowLimit) || rowLimit < 0) rowLimit = 0;
+  if (topPagesRowLimitInput) topPagesRowLimitInput.value = String(rowLimit);
+
+  let pageLimit = parseInt(topPagesPageLimitInput?.value, 10);
+  if (!Number.isFinite(pageLimit) || pageLimit < 0) pageLimit = 0;
+  if (topPagesPageLimitInput) topPagesPageLimitInput.value = String(pageLimit);
+
+  const { settings } = await chrome.storage.local.get("settings");
+  await chrome.storage.local.set({
+    settings: {
+      ...(settings || {}),
+      topPagesRowLimit: rowLimit,
+      topPagesPageLimit: pageLimit,
+    },
+  });
+}
+
+topPagesRowLimitInput?.addEventListener("change", saveTopPagesLimits);
+topPagesPageLimitInput?.addEventListener("change", saveTopPagesLimits);
 
 kwCountryCountInput?.addEventListener("change", saveKwLimits);
 kwPerCountryInput?.addEventListener("change", saveKwLimits);
@@ -1096,7 +1232,9 @@ kwCountrySelect?.addEventListener("change", async (e) => {
         response.isSemrushRunning ||
         response.isKeywordGapRunning ||
         response.isKeywordMagicRunning ||
-        response.isKwOverviewRunning;
+        response.isKwOverviewRunning ||
+        response.isTopPagesRunning ||
+        response.isJustScrapeRunning;
       if (!isRunning) {
         updateButtonStates(false);
       } else {
@@ -1157,6 +1295,26 @@ kwCountrySelect?.addEventListener("change", async (e) => {
   }
   if (kwPerCountryInput) {
     kwPerCountryInput.value = String(settings?.kwPerCountryCount || 20);
+  }
+  if (justScrapePagesMode) {
+    justScrapePagesMode.value = settings?.justScrapeAllPages === false ? "custom" : "all";
+  }
+  if (justScrapePageLimitInput) {
+    const saved = parseInt(settings?.justScrapePageLimit, 10);
+    justScrapePageLimitInput.value = String(saved > 0 ? saved : 1);
+  }
+  syncJustScrapePagesInput();
+  if (topPagesRowLimitInput) {
+    const saved = settings?.topPagesRowLimit;
+    topPagesRowLimitInput.value = String(
+      Number.isFinite(saved) && saved >= 0 ? saved : 0
+    );
+  }
+  if (topPagesPageLimitInput) {
+    const saved = settings?.topPagesPageLimit;
+    topPagesPageLimitInput.value = String(
+      Number.isFinite(saved) && saved >= 0 ? saved : 0
+    );
   }
   setKwCountryControlsVisibility(currentMode);
   if (isKwCountryMode(currentMode)) {
@@ -1600,10 +1758,52 @@ inputCsvInput?.addEventListener("change", async (e) => {
   e.target.value = "";
 });
 
-// The shared CSV can't drive Keyword Gap (that mode needs two separate URL sets).
+// The shared CSV can't drive Keyword Gap (that mode needs two separate URL sets),
+// and Just Scrape takes no list at all — it reads the report already on screen.
 function setInputCsvRowVisibility(mode) {
-  if (!inputCsvRow) return;
-  inputCsvRow.style.display = mode === "keywordgap" ? "none" : "flex";
+  const isJustScrape = mode === "justscrape";
+  if (inputCsvRow) {
+    inputCsvRow.style.display =
+      mode === "keywordgap" || isJustScrape ? "none" : "flex";
+  }
+  if (justScrapeInfoRow) {
+    justScrapeInfoRow.style.display = isJustScrape ? "flex" : "none";
+  }
+  if (justScrapePagesRow) {
+    justScrapePagesRow.style.display = isJustScrape ? "flex" : "none";
+  }
+  // START / END slice a CSV, so they mean nothing for a single open report.
+  if (rowRangeRow) rowRangeRow.style.display = isJustScrape ? "none" : "flex";
+}
+
+// Read the START / END row boxes and persist them for the background to slice
+// with. Row numbers are CSV row numbers, so row 1 is the header and row 2 is the
+// first piece of data — entering 0 or 1 is treated as "start at the beginning".
+async function saveRowRange(settings) {
+  let startRow = 1;
+  let endRow = 0;
+
+  if (startRowInput) {
+    startRow = parseInt(startRowInput.value, 10) || 1;
+    // Auto-adjust: row 0 or 1 becomes row 2 (first data row after header)
+    if (startRow <= 1) {
+      startRow = 2;
+      startRowInput.value = 2;
+    }
+  }
+  if (endRowInput) {
+    endRow = parseInt(endRowInput.value, 10) || 0;
+    // Auto-adjust: row 1 becomes row 2
+    if (endRow === 1) {
+      endRow = 2;
+      endRowInput.value = 2;
+    }
+  }
+
+  await chrome.storage.local.set({
+    settings: { ...(settings || {}), startRow, endRow },
+  });
+  return { startRow, endRow };
 }
 
 // Event Listeners
@@ -1630,7 +1830,15 @@ startBtn?.addEventListener("click", async () => {
     }
   }
 
-  if (mode === "keywordgap") {
+  if (mode === "justscrape") {
+    // No list, no navigation: the background reads the active tab's URL, works
+    // out which report it is, and scrapes it where it stands.
+    // Save first: a number typed without leaving the box has not fired
+    // "change" yet, and the background reads the setting at start.
+    await saveJustScrapePages();
+    setStatus("Starting Just Scrape...");
+    await chrome.runtime.sendMessage({ type: "START_JUST_SCRAPE" });
+  } else if (mode === "keywordgap") {
     // Keyword Gap mode
     setStatus("Loading Keyword Gap.csv...");
 
@@ -1683,6 +1891,20 @@ startBtn?.addEventListener("click", async () => {
 
     setStatus("Starting KW Overview...");
     await chrome.runtime.sendMessage({ type: "START_KW_OVERVIEW" });
+  } else if (mode === "toppages") {
+    // Top Pages reads the shared Input CSV's "Urls" column, reduced to one run
+    // per site by the background script.
+    const { semrushInputs } = await chrome.storage.local.get("semrushInputs");
+    if (countDistinctDomains(semrushInputs) === 0) {
+      setStatus('Error: No URLs loaded. Upload an Input CSV with a "Urls" column.');
+      updateButtonStates(false);
+      return;
+    }
+
+    await saveTopPagesLimits();
+    await saveRowRange(settings);
+    setStatus("Starting Top Pages...");
+    await chrome.runtime.sendMessage({ type: "START_TOP_PAGES" });
   } else {
     // Organic Research mode (existing behavior) + Domain/URL Overview modes (share URL inputs)
     if (mode !== "domainoverview" && mode !== "domainoverviewfull") {
@@ -1703,27 +1925,7 @@ startBtn?.addEventListener("click", async () => {
         ? "Starting URL Overview..."
         : "Starting Semrush..."
     );
-    let startRow = 1;
-    let endRow = 0;
-    if (startRowInput) {
-      startRow = parseInt(startRowInput.value, 10) || 1;
-      // Auto-adjust: row 0 or 1 becomes row 2 (first data row after header)
-      if (startRow <= 1) {
-        startRow = 2;
-        startRowInput.value = 2;
-      }
-    }
-    if (endRowInput) {
-      endRow = parseInt(endRowInput.value, 10) || 0;
-      // Auto-adjust: row 1 becomes row 2
-      if (endRow === 1) {
-        endRow = 2;
-        endRowInput.value = 2;
-      }
-    }
-    await chrome.storage.local.set({
-      settings: { ...settings, startRow, endRow },
-    });
+    await saveRowRange(settings);
     await chrome.runtime.sendMessage({ type: "START_SEMRUSH" });
   }
 });
@@ -1738,14 +1940,24 @@ stopBtn?.addEventListener("click", async () => {
 downloadBtn?.addEventListener("click", async () => {
   try {
     const { settings } = await chrome.storage.local.get("settings");
-    const mode = settings?.scrapeMode || "organic";
+    const selectedMode = settings?.scrapeMode || "organic";
+    // Just Scrape has no CSV of its own — it hands back the report type it last
+    // collected, so the download follows that bucket.
+    const mode =
+      selectedMode === "justscrape"
+        ? settings?.justScrapeLastKind || "organic"
+        : selectedMode;
 
-    if (mode === "keywordgap") {
+    if (mode === "generic") {
+      await chrome.runtime.sendMessage({ type: "DOWNLOAD_JUST_SCRAPE_CSV" });
+    } else if (mode === "keywordgap") {
       await chrome.runtime.sendMessage({ type: "DOWNLOAD_KEYWORD_GAP_CSV" });
     } else if (mode === "keywordmagic") {
       await chrome.runtime.sendMessage({ type: "DOWNLOAD_KEYWORD_MAGIC_CSV" });
     } else if (mode === "kwoverview") {
       await chrome.runtime.sendMessage({ type: "DOWNLOAD_KW_OVERVIEW_CSV" });
+    } else if (mode === "toppages") {
+      await chrome.runtime.sendMessage({ type: "DOWNLOAD_TOP_PAGES_CSV" });
     } else if (mode === "domainoverviewfull") {
       await chrome.runtime.sendMessage({ type: "DOWNLOAD_DOMAIN_OVERVIEW_FULL_CSV" });
     } else if (mode === "domainoverview") {

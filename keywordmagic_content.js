@@ -124,6 +124,9 @@
       if (!text) return;
       if (indexes.keyword === undefined && text === "keyword") indexes.keyword = index;
       else if (indexes.volume === undefined && text === "volume") indexes.volume = index;
+      // "KD %" (sometimes "KD" or "Keyword Difficulty"). Optional: a table
+      // without it still yields keyword + volume.
+      else if (indexes.kd === undefined && /^(kd\b|keyword difficulty)/.test(text)) indexes.kd = index;
     });
 
     return indexes.keyword !== undefined && indexes.volume !== undefined ? indexes : null;
@@ -146,6 +149,13 @@
   // Semrush also renders this table as plain <div>s inside a scroll container
   // (igc-ui-kit-*-scroll-container) with no table/role markup at all. Nothing
   // semantic to key off there, so rows are found from the keyword links.
+
+  // KD cell text -> "0".."100", or "" when the cell is empty / "n/a". The cell
+  // pairs the number with a coloured dot, so only the number is kept.
+  function cleanKd(text) {
+    const m = String(text || "").match(/^\s*(\d{1,3})\s*%?\s*$/);
+    return m && parseInt(m[1], 10) <= 100 ? m[1] : "";
+  }
 
   // Leaf texts of a row, in visual order: keyword, intent, volume, KD, updated.
   function leafTexts(row) {
@@ -223,11 +233,18 @@
 
       // Volume is the first bare number after the keyword: Intent ("n/a", "I")
       // is not numeric, KD comes later, and "1 month" is not a bare number.
-      const volume = found.after.find((t) => /^\d[\d,.]*$/.test(t));
-      if (!volume) continue;
+      const volumeIndex = found.after.findIndex((t) => /^\d[\d,.]*$/.test(t));
+      if (volumeIndex === -1) continue;
+      const volume = found.after[volumeIndex];
+
+      // KD is the next whole number 0-100 after Volume: Trend is a chart with
+      // no text, and CPC (the column after KD) always carries a decimal point.
+      const kdText = found.after
+        .slice(volumeIndex + 1)
+        .find((t) => /^\d{1,3}%?$/.test(t) || /^n\/a$/i.test(t));
 
       seen.add(keyword);
-      results.push({ keyword, volume: volume.replace(/,/g, "") });
+      results.push({ keyword, volume: volume.replace(/,/g, ""), kd: cleanKd(kdText) });
     }
 
     return results;
@@ -256,10 +273,12 @@
 
         let keyword = "";
         let volume = "";
+        let kd = "";
 
         if (indexes) {
           keyword = normText(cells[indexes.keyword]);
           volume = normText(cells[indexes.volume]);
+          if (indexes.kd !== undefined) kd = cleanKd(normText(cells[indexes.kd]));
         } else {
           const link = row.querySelector('[data-ui-name="Link.Text"], a');
           keyword = normText(link);
@@ -274,7 +293,7 @@
         if (!keyword) continue;
         if (keyword.toLowerCase() === "keyword") continue; // unmarked header row
 
-        results.push({ keyword, volume: volume.replace(/,/g, "") });
+        results.push({ keyword, volume: volume.replace(/,/g, ""), kd });
       }
     }
 
@@ -427,7 +446,53 @@
   }
 
   // --------------------------------------------------------------- main run
-  async function runKeywordMagicScrape(keyword, rowNumber, wantedCountry, topCountry, countryCount, kwPerCountry, skipSearch) {
+  // Just Scrape: read the table page by page. `pageLimit` 0 = every page.
+  // Each page is streamed as its own KEYWORD_MAGIC_PAGE_RESULT so the popup
+  // counter moves while a long report is walked.
+  async function scrapeAllPages(keyword, rowNumber, country, pageLimit) {
+    const pager = window.SemrushPager;
+    const cap = pager ? pager.pageCap(pageLimit) : 1;
+    const seen = new Set();
+    const all = [];
+    const firstKeyword = () => scrapeFirstPage(1, true)[0]?.keyword || "";
+
+    for (let page = 1; page <= cap; page++) {
+      if (shouldStop) break;
+
+      const fresh = scrapeFirstPage(0, true).filter((r) => {
+        if (seen.has(r.keyword)) return false;
+        seen.add(r.keyword);
+        return true;
+      });
+      if (page > 1 && fresh.length === 0) break; // pager handed back a page we had
+
+      if (fresh.length > 0) {
+        all.push(...fresh.map((r) => ({ ...r, country })));
+        chrome.runtime.sendMessage({
+          type: "KEYWORD_MAGIC_PAGE_RESULT",
+          keyword,
+          rowNumber,
+          country,
+          rows: fresh,
+        });
+      }
+
+      const info = pager ? pager.pageInfo() : {};
+      chrome.runtime
+        .sendMessage({
+          type: "LOG",
+          message: `[Just Scrape] Keyword Magic page ${page}${info.total ? `/${info.total}` : ""}: +${fresh.length} (total ${all.length})`,
+        })
+        .catch(() => {});
+
+      if (page >= cap || !pager) break;
+      const moved = await pager.goNext(firstKeyword, { shouldStop: () => shouldStop });
+      if (!moved) break;
+    }
+    return all;
+  }
+
+  async function runKeywordMagicScrape(keyword, rowNumber, wantedCountry, topCountry, countryCount, kwPerCountry, skipSearch, walkPages = false, pageLimit = 0) {
     console.log(`[KeywordMagic] Starting scrape for keyword: ${keyword}`);
 
     try {
@@ -530,6 +595,13 @@
         if (shouldStop) return;
 
         const country = getCurrentCountryName();
+
+        if (walkPages) {
+          countriesUsed.push(country);
+          allRows.push(...(await scrapeAllPages(keyword, rowNumber, country, pageLimit)));
+          continue;
+        }
+
         const rows = scrapeFirstPage(kwPerCountry);
         countriesUsed.push(country);
 
@@ -590,6 +662,8 @@
           countryCount,
           kwPerCountry,
           skipSearch,
+          walkPages,
+          pageLimit,
         } = msg;
         runKeywordMagicScrape(
           keyword,
@@ -598,7 +672,9 @@
           !!topCountry,
           countryCount,
           kwPerCountry,
-          !!skipSearch
+          !!skipSearch,
+          !!walkPages,
+          parseInt(pageLimit, 10) || 0
         );
       })();
     }

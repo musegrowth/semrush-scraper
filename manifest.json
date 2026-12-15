@@ -8,7 +8,8 @@
     "storage",
     "scripting",
     "downloads",
-    "downloads.shelf"
+    "downloads.shelf",
+    "unlimitedStorage"
   ],
   "host_permissions": [
     "https://*.semrush.com/*",
@@ -62,6 +63,7 @@
       ],
       "js": [
         "hud.js",
+        "pager.js",
         "content.js"
       ],
       "css": [
@@ -80,6 +82,7 @@
       ],
       "js": [
         "hud.js",
+        "pager.js",
         "keywordgap_content.js"
       ],
       "css": [
@@ -98,8 +101,28 @@
       ],
       "js": [
         "hud.js",
+        "pager.js",
         "country_select.js",
         "keywordmagic_content.js"
+      ],
+      "css": [
+        "popup.css"
+      ],
+      "run_at": "document_idle"
+    },
+    {
+      "matches": [
+        "https://*.semrush.com/analytics/toppages/*",
+        "https://smrs2.digitavision.com/analytics/toppages/*",
+        "https://smrs.digitavision.com/analytics/toppages/*",
+        "https://smrs1.digitavision.com/analytics/toppages/*",
+        "https://smrs4.digitavision.com/analytics/toppages/*",
+        "https://*.1clkaccess.store/analytics/toppages/*"
+      ],
+      "js": [
+        "hud.js",
+        "pager.js",
+        "toppages_content.js"
       ],
       "css": [
         "popup.css"
@@ -133,8 +156,11 @@
         "keywordgap_content.js",
         "keywordmagic_content.js",
         "kwoverview_content.js",
+        "toppages_content.js",
         "country_select.js",
-        "Keyword Gap.csv"
+        "Keyword Gap.csv",
+        "pager.js",
+        "generic_content.js"
       ],
       "matches": [
         "<all_urls>"

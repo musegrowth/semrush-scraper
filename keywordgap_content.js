@@ -241,7 +241,68 @@
     return false;
   }
 
-  // Scrape keywords and volumes from the table
+  // ------------------------------------------------------------------ KD
+  // "35" from a KD cell (number + coloured dot), "" when empty / n/a.
+  function cleanKd(text) {
+    const m = String(text || "").match(/^\s*(\d{1,3})\s*%?\s*$/);
+    return m && parseInt(m[1], 10) <= 100 ? m[1] : "";
+  }
+
+  // "KD: 35" / "Keyword Difficulty 35%" -> "35"
+  function kdFromLabel(label) {
+    const m = String(label || "").match(/(?:kd|difficulty)\D*?(\d{1,3})\s*%?\s*$/i);
+    return m && parseInt(m[1], 10) <= 100 ? m[1] : "";
+  }
+
+  // Horizontal span of the "KD %" column header. The competitor Position
+  // columns also hold numbers 1-100, so KD cannot be picked out by value —
+  // only by which column a cell sits under.
+  function findKdSpan(scope) {
+    const root = scope || document;
+    for (const node of root.querySelectorAll("th, div, span, p")) {
+      if (node.children.length > 0) continue;
+      const text = (node.textContent || "").replace(/\s+/g, " ").trim().toLowerCase();
+      if (!/^(kd\s*%?|keyword difficulty)$/.test(text)) continue;
+
+      const cell =
+        node.closest('[role="columnheader"], th, [data-ui-name="Head.Cell"], [data-ui-name="DataTable.Column"]') ||
+        node;
+      const rect = cell.getBoundingClientRect();
+      if (rect.width > 0) return { left: rect.left, right: rect.right };
+    }
+    return null;
+  }
+
+  function readKd(row, span) {
+    if (!row) return "";
+
+    // A labelled cell, like Volume's aria-label="Volume: 12100".
+    const labelled = row.querySelector(
+      '[aria-label^="KD"], [aria-label*="Keyword Difficulty" i]'
+    );
+    if (labelled) {
+      const v = kdFromLabel(labelled.getAttribute("aria-label"));
+      if (v) return v;
+      const t = cleanKd(labelled.textContent);
+      if (t) return t;
+    }
+
+    if (!span) return "";
+    // The smallest element under the KD header that holds a number is the
+    // value; the dot next to it has no text.
+    for (const el of row.querySelectorAll("*")) {
+      const rect = el.getBoundingClientRect();
+      if (rect.width <= 0) continue;
+      const mid = rect.left + rect.width / 2;
+      if (mid < span.left || mid > span.right) continue;
+      if (el.children.length > 0) continue;
+      const v = cleanKd(el.textContent);
+      if (v) return v;
+    }
+    return "";
+  }
+
+  // Scrape keywords, volumes and KD from the table
   function scrapeKeywordsAndVolumes() {
     const results = [];
 
@@ -251,6 +312,9 @@
 
     // Try to find the table first
     const table = document.querySelector('table, [role="table"], [data-ui-name="Table"]');
+
+    // Measured once per read: the KD column's position on screen.
+    const kdSpan = findKdSpan(table);
 
     if (table) {
       // Try row-based extraction
@@ -284,7 +348,7 @@
         }
 
         if (keyword) {
-          results.push({ keyword, volume: volume || "N/A" });
+          results.push({ keyword, volume: volume || "N/A", kd: readKd(row, kdSpan) });
         }
       });
     }
@@ -312,7 +376,7 @@
               }
             }
           }
-          results.push({ keyword, volume });
+          results.push({ keyword, volume, kd: readKd(parent, kdSpan) });
         }
       });
     }
@@ -322,6 +386,57 @@
   }
 
   // Main run function triggered by message from background
+  // Just Scrape: the tab is already on a comparison the user set up themselves,
+  // so steps 1-4 (fill the URLs, compare, wait, switch to Missing) would throw
+  // that away. Read the table that is on screen instead.
+  // `pageLimit` 0 = every page of the result table.
+  async function runJustScrapeKeywordGap(ourUrl, rowNumber, pageLimit = 0) {
+    console.log("[KeywordGap] Just Scrape: reading the results already on screen");
+
+    try {
+      const pager = window.SemrushPager;
+      const cap = pager ? pager.pageCap(pageLimit) : 1;
+      const seen = new Set();
+      const results = [];
+      const firstKeyword = () => scrapeKeywordsAndVolumes()[0]?.keyword || "";
+
+      for (let page = 1; page <= cap; page++) {
+        if (shouldStop) break;
+        const fresh = scrapeKeywordsAndVolumes().filter((r) => {
+          if (!r.keyword || seen.has(r.keyword)) return false;
+          seen.add(r.keyword);
+          return true;
+        });
+        if (page > 1 && fresh.length === 0) break;
+        results.push(...fresh);
+        chrome.runtime
+          .sendMessage({
+            type: "LOG",
+            message: `[Just Scrape] Keyword Gap page ${page}: +${fresh.length} (total ${results.length})`,
+          })
+          .catch(() => {});
+
+        if (page >= cap || !pager) break;
+        if (!(await pager.goNext(firstKeyword, { shouldStop: () => shouldStop }))) break;
+      }
+      chrome.runtime.sendMessage({
+        type: "KEYWORD_GAP_RESULT",
+        ourUrl,
+        rowNumber,
+        rows: results,
+      });
+      console.log(`[KeywordGap] Just Scrape found ${results.length} keywords`);
+    } catch (error) {
+      console.error("[KeywordGap] Just Scrape error:", error);
+      chrome.runtime.sendMessage({
+        type: "KEYWORD_GAP_ERROR",
+        ourUrl,
+        rowNumber,
+        error: error.message,
+      });
+    }
+  }
+
   async function runKeywordGapScrape(ourUrl, competitors, rowNumber) {
     console.log(`[KeywordGap] Starting scrape for: ${ourUrl}`);
     console.log(`[KeywordGap] Competitors: ${competitors.join(", ")}`);
@@ -417,7 +532,11 @@
         }
 
         shouldStop = false;
-        const { ourUrl, competitors, rowNumber } = msg;
+        const { ourUrl, competitors, rowNumber, justScrape, pageLimit } = msg;
+        if (justScrape) {
+          runJustScrapeKeywordGap(ourUrl, rowNumber, parseInt(pageLimit, 10) || 0);
+          return;
+        }
         runKeywordGapScrape(ourUrl, competitors, rowNumber);
       })();
     }
